@@ -1,0 +1,98 @@
+.page {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  min-height: 100svh;
+  background: #050505;
+  color: #fff;
+  font-family: var(--font-inter), Arial, sans-serif;
+}
+.page a:focus-visible { outline: 2px solid #fff; outline-offset: 5px; }
+.backdrop { position: absolute; inset: 0; z-index: -1; overflow: hidden; }
+.backdropImage { object-fit: cover; object-position: center 54%; opacity: .6; filter: contrast(1.05) saturate(.78); }
+.backdropShade { position: absolute; inset: 0; background: linear-gradient(180deg, #0505051f, #05050573 45%, #050505db 80%, #050505), linear-gradient(90deg, #0505058f, #05050533 50%, #0505058f); }
+.skipLink { position: absolute; top: 12px; left: 16px; z-index: 5; padding: 10px 16px; background: #fff; color: #050505; border-radius: 8px; }
+.skipLink:not(:focus) { clip-path: inset(50%); }
+.header { border-bottom: 1px solid #ffffff1a; background: #050505b8; }
+.headerInner { display: flex; align-items: center; justify-content: space-between; gap: 20px; height: 64px; max-width: 1180px; margin: auto; padding: 0 16px; }
+.wordmark { font-size: 20px; font-weight: 500; }
+.headerSignIn { display: inline-flex; min-height: 44px; align-items: center; gap: 9px; font-size: 13px; color: #ffffffb8; transition: color .18s; }
+.headerSignIn:hover { color: #fff; }
+.main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 0 16px; display: flex; flex: 1; flex-direction: column; }
+.hero { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; padding: 58px 0 62px; text-align: center; }
+.eyebrow { display: inline-flex; align-items: center; gap: 9px; border: 1px solid #ffffff24; border-radius: 8px; background: #ffffff0a; padding: 8px 12px; color: #ffffffc7; font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: 1.2px; }
+.eyebrow > span { width: 5px; height: 5px; background: #e01616; border-radius: 50%; }
+.hero h1 { margin: 24px 0 0; max-width: 980px; font-size: clamp(50px, 6.6vw, 86px); font-weight: 350; letter-spacing: -3.8px; line-height: 1.06; text-wrap: balance; }
+.hero h1 > span { color: #ffffffe0; }
+.description { max-width: 490px; margin-top: 25px; color: #ffffffb8; font-size: 16px; line-height: 1.8; text-wrap: pretty; }
+.actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-top: 31px; }
+.primaryAction, .secondaryAction { min-height: 48px; border-radius: 8px; padding: 0 21px; gap: 24px; font-size: 13px; font-weight: 500; }
+.primaryAction { background: #e01616; color: #fff; border: 1px solid #e01616; }
+.primaryAction:hover { background: #c91414; border-color: #c91414; }
+.secondaryAction { background: #ffffff08; color: #ffffffd9; border: 1px solid #ffffff29; }
+.secondaryAction:hover { background: #ffffff12; color: #fff; }
+.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); list-style: none; margin: 0; padding: 26px 0 28px; border-top: 1px solid #ffffff29; }
+.steps li { display: flex; gap: 17px; padding: 0 30px; border-left: 1px solid #ffffff1a; }
+.steps li:first-child { padding-left: 0; border-left: 0; }
+.steps li:last-child { padding-right: 0; }
+.stepNumber { flex-shrink: 0; padding-top: 2px; color: #ffaaa1; font-size: 10px; font-weight: 500; }
+.steps h2 { font-size: 14px; font-weight: 500; color: #ffffffe6; letter-spacing: -.15px; }
+.steps p { max-width: 255px; margin-top: 7px; color: #ffffff9e; font-size: 12px; line-height: 1.7; }
+.footer { display: flex; justify-content: space-between; align-items: center; gap: 20px; width: 100%; max-width: 1180px; margin: 0 auto; padding: 0 16px 13px; font-size: 10px; color: #ffffff8f; }
+.footer nav { display: flex; gap: 22px; }
+.footer a { display: inline-flex; min-height: 32px; align-items: center; transition: color .18s; }
+.footer a:hover { color: #fff; }
+@media (max-width: 1220px) {
+  .headerInner, .main { padding-left: 32px; padding-right: 32px; }
+  .footer { padding-left: 32px; padding-right: 32px; }
+}
+@media (min-width: 761px) and (max-height: 800px) {
+  .hero { padding-top: 32px; padding-bottom: 34px; }
+  .hero h1 { font-size: clamp(48px, 6vw, 76px); }
+  .description { margin-top: 20px; }
+  .actions { margin-top: 25px; }
+  .steps { padding-top: 22px; padding-bottom: 22px; }
+}
+@media (max-width: 760px) {
+  .headerInner { padding: 0 24px; }
+  .headerSignIn { font-size: 12px; gap: 6px; }
+  .main { padding: 0 24px; }
+  .hero { align-items: flex-start; text-align: left; padding: 35px 0 32px; }
+  .eyebrow { padding: 7px 10px; font-size: 9px; letter-spacing: .8px; }
+  .hero h1 { font-size: clamp(43px, 8.2vw, 61px); letter-spacing: -1.8px; line-height: 1.08; max-width: 590px; }
+  .hero h1 > span { display: inline-block; }
+  .description { font-size: 14px; line-height: 1.75; margin-top: 20px; max-width: 440px; }
+  .actions { justify-content: flex-start; margin-top: 25px; gap: 10px; }
+  .primaryAction, .secondaryAction { padding: 0 17px; font-size: 12px; gap: 18px; }
+  .steps { padding-top: 22px; padding-bottom: 20px; }
+  .steps li { display: block; padding: 0 15px; }
+  .stepNumber { display: block; font-size: 9px; margin-bottom: 9px; }
+  .steps h2 { font-size: 12px; line-height: 1.45; }
+  .steps p { font-size: 11px; line-height: 1.6; }
+  .footer { padding-left: 24px; padding-right: 24px; font-size: 9px; gap: 12px; }
+  .footer nav { gap: 17px; }
+  .backdropImage { object-position: 65% center; opacity: .5; }
+  .backdropShade { background: linear-gradient(180deg, #0505055c, #0505059c 45%, #050505eb 85%, #050505), linear-gradient(90deg, #05050545, transparent); }
+}
+@media (max-width: 480px) {
+  .hero h1 { max-width: 350px; }
+  .actions { width: 100%; flex-direction: column; }
+  .primaryAction, .secondaryAction { width: 100%; justify-content: space-between; min-height: 45px; }
+  .secondaryAction { justify-content: center; }
+  .steps li { padding: 0 11px; }
+  .steps h2 { max-width: 95px; }
+  .steps p { margin-top: 6px; }
+}
+@media (max-width: 360px) {
+  .headerInner, .main { padding-left: 20px; padding-right: 20px; }
+  .headerSignIn { font-size: 11px; }
+  .hero h1 { font-size: 39px; }
+  .description { font-size: 13px; }
+  .steps li { padding: 0 9px; }
+  .steps h2 { font-size: 11px; }
+  .steps p { font-size: 10px; }
+  .footer { padding-left: 20px; padding-right: 20px; }
+  .footer > span { max-width: 170px; }
+}
+@media (prefers-reduced-motion: reduce) { .page * { transition: none !important; } }
