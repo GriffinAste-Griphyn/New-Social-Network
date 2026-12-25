@@ -1,0 +1,30 @@
+/* Keep the canvas behind Safari’s controls dark, including during overscroll. */
+html:has(.advertise),
+body:has(.advertise) {
+  background-color: #050505;
+  color-scheme: dark;
+}
+
+.advertise {
+  display: grid;
+  min-height: 100dvh;
+}
+
+.advertise header {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.advertise h1 + p {
+  text-wrap: balance;
+}
+
+.advertise footer {
+  padding-bottom: max(13px, env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 480px) {
+  .advertise h1 {
+    font-size: clamp(40px, 13vw, 56px);
+    letter-spacing: -.05em;
+  }
+}
