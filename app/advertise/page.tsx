@@ -8,7 +8,7 @@ import shell from "@/components/marketing-shell.module.css"
 import styles from "./advertise.module.css"
 
 const title = "Advertise on UBEYE"
-const description = "Run video ads in The Daily or sponsor stories that mention your brand."
+const description = "Sponsor stories that mention your brand."
 
 export const metadata: Metadata = {
   title,
@@ -27,18 +27,18 @@ export const viewport: Viewport = {
 const steps = [
   {
     number: "01",
-    title: "Get started",
-    description: "Create your advertiser account.",
+    title: "Choose tags",
+    description: "Add your brand’s handle or hashtag.",
   },
   {
     number: "02",
     title: "Set a budget",
-    description: "Choose how much to spend each day.",
+    description: "Set a rate per story and a spending limit.",
   },
   {
     number: "03",
-    title: "Track spend",
-    description: "Review charges and creator payouts.",
+    title: "Track payouts",
+    description: "See what each creator earns.",
   },
 ]
 
