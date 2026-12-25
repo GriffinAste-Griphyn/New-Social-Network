@@ -1,0 +1,38 @@
+.panel { width: min(100%, 390px); margin: auto; padding: clamp(48px, 9vh, 96px) 0; overflow-wrap: anywhere; }
+.panel h1 { margin-top: 18px; font-size: clamp(34px, 6vw, 42px); font-weight: 350; letter-spacing: -.048em; line-height: 1.1; text-wrap: balance; }
+.description, .message, .error { font-size: 14px; line-height: 1.7; color: #ffffffbf; margin-top: 16px; }
+.message, .error { padding: 10px 14px; background: #ffffff0d; border-radius: 8px; }
+.error { background: #e0161624; color: #ffb4a6; }
+.panel form { display: grid; gap: 20px; margin-top: 30px; }
+.panel label, .passwordLabel { display: block; font-size: 13px; color: #ffffffdb; margin-bottom: 8px; }
+.panel .passwordLabel { display: flex; justify-content: space-between; gap: 12px; }
+.passwordLabel label { margin: 0; }
+.passwordLabel a, .panel small { font-size: 12px; color: #ffffffb0; }
+.panel small { display: block; margin-top: 8px; }
+.panel input:not([type="hidden"]) {
+  height: 48px;
+  border-radius: 8px;
+  background: #151515ed;
+  border: 1px solid #ffffff38;
+  font-size: 16px;
+  color: #fff;
+  padding-left: 14px;
+}
+.panel input:focus-visible { outline: 2px solid #fff; outline-offset: 2px; box-shadow: none; }
+.panel button[type="button"] { color: #ffffffb8; }
+.panel button[type="submit"], .panel > a {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  min-height: 48px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  background: #e01616;
+}
+.panel button[type="submit"]:hover { background: #c91414; }
+.panel > a, .panel form + form button[type="submit"] { border: 1px solid #ffffff30; background: #ffffff08; }
+.panel > a, .panel form + form { margin-top: 12px; }
+.panel > a:hover, .panel form + form button[type="submit"]:hover { background: #ffffff18; }
+.passwordLabel a:hover, .panel button[type="button"]:hover { color: white; }

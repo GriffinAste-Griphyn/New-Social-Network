@@ -1,5 +1,9 @@
 import type { Metadata } from "next"
-import Link from "next/link"
+import { PublicPage } from "@/components/public-page"
+import page from "@/components/public-page.module.css"
+import styles from "@/components/legal-page-layout.module.css"
+
+export { publicViewport as viewport } from "@/components/public-page"
 
 export const metadata: Metadata = {
   title: "The Daily Rules | UBEYE",
@@ -20,39 +24,23 @@ const rules = [
 
 export default function DailyRulesPage() {
   return (
-    <main className="min-h-screen bg-[#f7f7f4] px-5 py-10 text-[#18181b]">
-      <div className="mx-auto max-w-3xl">
-        <Link href="/" className="text-2xl font-medium tracking-tight">
-          UBEYE
-        </Link>
-        <section className="mt-10 rounded-[8px] border border-[#e4e4e7] bg-white p-6 shadow-sm">
-          <p className="text-sm font-medium uppercase tracking-[0.16em] text-[#71717a]">
-            The Daily
-          </p>
-          <h1 className="mt-3 text-4xl font-[350] tracking-tight">
-            Rules summary
-          </h1>
-          <p className="mt-4 text-sm leading-6 text-[#52525b]">
-            This page summarizes the intended launch rules for The Daily. It is
-            not a substitute for final legal review or production official
-            rules.
-          </p>
-
-          <div className="mt-7 grid gap-3">
-            {rules.map((rule) => (
-              <div key={rule} className="rounded-[8px] bg-[#fafafa] p-4 text-sm leading-6">
-                {rule}
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-7 rounded-[8px] border border-[#bfdbfe] bg-[#eff6ff] p-4 text-sm leading-6 text-[#1d4ed8]">
-            Apple is not a sponsor of, involved in, or responsible for The
-            Daily, entries, winner selection, rewards, payment processing, or
-            payouts.
-          </div>
-        </section>
-      </div>
-    </main>
+    <PublicPage>
+      <header className={page.intro}>
+        <p className={page.eyebrow}>The Daily</p>
+        <h1>Rules summary</h1>
+        <p className={page.description}>
+          This page summarizes the intended launch rules for The Daily. It is
+          not a substitute for final legal review or production official rules.
+        </p>
+      </header>
+      <ol className={styles.rules}>
+        {rules.map(rule => <li key={rule}>{rule}</li>)}
+      </ol>
+      <p className={page.description}>
+        Apple is not a sponsor of, involved in, or responsible for The
+        Daily, entries, winner selection, rewards, payment processing, or
+        payouts.
+      </p>
+    </PublicPage>
   )
 }

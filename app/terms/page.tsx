@@ -2,6 +2,8 @@ import type { Metadata } from "next"
 
 import { LegalPageLayout } from "@/components/legal-page-layout"
 
+export { publicViewport as viewport } from "@/components/public-page"
+
 export const metadata: Metadata = {
   title: "Terms | UBEYE",
   description:

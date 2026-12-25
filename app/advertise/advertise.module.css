@@ -1,10 +1,3 @@
-/* Keep the canvas behind Safari’s controls dark, including during overscroll. */
-html:has(.advertise),
-body:has(.advertise) {
-  background-color: #050505;
-  color-scheme: dark;
-}
-
 .advertise {
   display: grid;
   min-height: 100dvh;

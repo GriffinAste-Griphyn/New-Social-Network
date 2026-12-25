@@ -1,0 +1,40 @@
+.updated { margin-top: 24px; color: #ffffff9e; font-size: 12px; }
+.document {
+  display: grid;
+  grid-template-columns: 25% minmax(0, 1fr);
+  gap: 7%;
+  border-top: var(--line);
+  padding-bottom: 48px;
+}
+.sidebar { position: sticky; top: 0; align-self: start; max-height: 100dvh; overflow: auto; padding-block: 46px; }
+.mobileIndex { display: none; }
+.links { display: grid; margin-top: 18px; }
+.links a { color: #ffffffaa; font-size: 13px; line-height: 1.5; padding: 7px 0; }
+.links a:hover, .article section:target > span { color: #fff; }
+.article section {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  gap: 12px;
+  padding: 42px 0;
+  scroll-margin-top: 12px;
+}
+.article section + section, .rules li { border-top: var(--line); }
+.article section > span { padding-top: 8px; font-size: 11px; color: #ffaaa1; }
+.article h2 { font-size: clamp(24px, 2.5vw, 31px); line-height: 1.2; font-weight: 350; letter-spacing: -.035em; }
+.article p, .rules { font-size: 16px; line-height: 1.85; color: #ffffffbf; overflow-wrap: anywhere; }
+.article p { margin-top: 18px; }
+.rules { max-width: 76ch; border-bottom: var(--line); }
+.rules li { padding-block: 24px; }
+.rules + p { margin-bottom: 56px; }
+@media (max-width: 800px) {
+  .document { display: block; padding-bottom: 20px; }
+  .sidebar { display: none; }
+  .mobileIndex { display: block; font-size: 14px; border-bottom: var(--line); }
+  .mobileIndex summary { padding-block: 18px; cursor: pointer; }
+  .links { margin: 0 0 18px; }
+  .links a { padding: 11px 0; }
+  .article section { grid-template-columns: 1fr; gap: 12px; padding: 30px 0; }
+  .article section > span { padding-top: 0; }
+  .article p, .rules { font-size: 15px; }
+  .article p { margin-top: 14px; }
+}
