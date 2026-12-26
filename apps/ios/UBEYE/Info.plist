@@ -38,7 +38,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>UBEYE uses the camera to create story posts.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>UBEYE uses the microphone when recording video stories.</string>
+	<string>UBEYE uses your microphone to record spoken answers, voice notes, and video stories.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>UBEYE can save edited story media to your library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

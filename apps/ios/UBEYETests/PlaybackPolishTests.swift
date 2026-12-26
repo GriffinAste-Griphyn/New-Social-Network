@@ -1,9 +1,116 @@
 import AVFoundation
+import SwiftUI
 import XCTest
 import UIKit
 @testable import UBEYE
 
 final class PlaybackPolishTests: XCTestCase {
+    @MainActor
+    func testComposerVideoStopsWhenDetachedEvenIfPreviewIsRetained() async throws {
+        let fixture = MediaRegressionFixtures.directory.appendingPathComponent("audit-motion.mp4")
+        guard FileManager.default.fileExists(atPath: fixture.path) else { throw XCTSkip("Generate the synthetic motion fixture") }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        let preview = StoryVideoPreviewView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        window.rootViewController?.view.addSubview(preview)
+        preview.configure(url: fixture, mirrorsHorizontally: false)
+        let layer = try XCTUnwrap(preview.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
+        let player = try XCTUnwrap(layer.player)
+        defer { player.pause(); preview.removeFromSuperview(); window.isHidden = true }
+        for _ in 0..<300 where !(player.currentTime().seconds >= 0.2) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.2, "Fixture must actually play before dismissal")
+        preview.removeFromSuperview()
+        XCTAssertEqual(player.rate, 0, "Dismissal must stop the retained looping player immediately")
+        // A queued SwiftUI update must not restart the dismissed preview.
+        preview.configure(url: fixture, mirrorsHorizontally: false)
+        XCTAssertEqual(player.rate, 0, "An update after dismissal restarted the hidden video")
+        let stoppedTime = player.currentTime().seconds
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(player.currentTime().seconds, stoppedTime, accuracy: 0.05)
+    }
+
+    @MainActor
+    func testComposerPreviewPausesWhileMountedAndOnlyResumesWhenActive() async throws {
+        let fixture = MediaRegressionFixtures.directory.appendingPathComponent("audit-motion.mp4")
+        guard FileManager.default.fileExists(atPath: fixture.path) else { throw XCTSkip("Generate the synthetic motion fixture") }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: StoryVideoPreview(url: fixture, isActive: true))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+        var preview: StoryVideoPreviewView?
+        for _ in 0..<100 where preview == nil {
+            preview = findComposerPreview(in: host.view)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let view = try XCTUnwrap(preview)
+        let layer = try XCTUnwrap(view.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
+        let player = try XCTUnwrap(layer.player)
+        defer { view.stop() }
+        for _ in 0..<300 where !(player.currentTime().seconds >= 0.2) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.2)
+        // Home navigation, submitting an upload, and an inactive scene all
+        // supply false without requiring the retained UIKit view to disappear.
+        for _ in 0..<3 {
+            host.rootView = StoryVideoPreview(url: fixture, isActive: false)
+            for _ in 0..<100 where player.rate != 0 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(view.window, "Exercise the mounted, hidden tab path")
+            XCTAssertEqual(player.rate, 0)
+            host.rootView = StoryVideoPreview(url: fixture, isActive: false, mirrorsHorizontally: true)
+            let pausedTime = player.currentTime().seconds
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(player.rate, 0, "An unrelated SwiftUI update must not restart playback")
+            XCTAssertEqual(player.currentTime().seconds, pausedTime, accuracy: 0.05)
+            host.rootView = StoryVideoPreview(url: fixture, isActive: true)
+            for _ in 0..<100 where player.rate == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(layer.player === player, "Returning to an unsent draft should reuse its preview")
+            XCTAssertEqual(player.rate, 1)
+        }
+        StoryVideoPreview.dismantleUIView(view, coordinator: ())
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertNil(player.currentItem)
+        XCTAssertNil(layer.player)
+    }
+
+    @MainActor
+    func testComposerPreviewReplacementStopsOldLoopAndInactiveVideoDoesNotStart() throws {
+        let fixture = MediaRegressionFixtures.directory.appendingPathComponent("audit-motion.mp4")
+        guard FileManager.default.fileExists(atPath: fixture.path) else { throw XCTSkip("Generate the synthetic motion fixture") }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        let preview = StoryVideoPreviewView()
+        window.rootViewController?.view.addSubview(preview)
+        defer { preview.stop(); preview.removeFromSuperview(); window.isHidden = true }
+        preview.configure(url: fixture, mirrorsHorizontally: false)
+        let layer = try XCTUnwrap(preview.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
+        let oldPlayer = try XCTUnwrap(layer.player)
+        preview.configure(url: MediaRegressionFixtures.directory.appendingPathComponent("audit-detail.mp4"), mirrorsHorizontally: false, isActive: false)
+        XCTAssertEqual(oldPlayer.rate, 0)
+        XCTAssertNil(oldPlayer.currentItem)
+        XCTAssertFalse(layer.player === oldPlayer)
+        XCTAssertEqual(layer.player?.rate, 0)
+        preview.stop()
+        preview.stop()
+        XCTAssertNil(layer.player)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.path), "Stopping playback must preserve the upload source")
+    }
+
+    @MainActor
+    private func findComposerPreview(in view: UIView) -> StoryVideoPreviewView? {
+        if let preview = view as? StoryVideoPreviewView { return preview }
+        return view.subviews.lazy.compactMap { self.findComposerPreview(in: $0) }.first
+    }
+
     func testReversalPrioritizesPreviousItemsWithoutLosingActive() {
         XCTAssertEqual(StoryWarmOrder.indices(active: 4, count: 8, mode: .standard, direction: -1), [4, 3, 2, 1, 5])
         XCTAssertEqual(StoryWarmOrder.indices(active: 4, count: 8, mode: .constrained, direction: -1), [4, 3])

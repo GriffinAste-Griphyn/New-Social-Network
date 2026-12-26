@@ -115,9 +115,12 @@ final class UBEYEResourceMonitor: ObservableObject {
 
     private func refreshPowerState() {
         let previousMode = mode
+        let previousLowPower = isLowPowerModeEnabled
+        let previousThermal = thermalState
         isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         thermalState = ProcessInfo.processInfo.thermalState
-        reportModeChange(from: previousMode)
+        reportModeChange(from: previousMode, mediaInputsChanged:
+            previousLowPower != isLowPowerModeEnabled || previousThermal != thermalState)
     }
 
     private func registerMemoryPressure() {
@@ -134,9 +137,13 @@ final class UBEYEResourceMonitor: ObservableObject {
         }
     }
 
-    private func reportModeChange(from previousMode: UBEYEAdaptiveMode) {
+    private func reportModeChange(from previousMode: UBEYEAdaptiveMode, mediaInputsChanged: Bool = false) {
+        // Fair heat and Low Power share a motion mode, but have different player
+        // budgets. Publish their changes even when that coarse mode is unchanged.
+        if previousMode != mode || mediaInputsChanged {
+            NotificationCenter.default.post(name: NetworkQualityMonitor.playbackBudgetChanged, object: nil)
+        }
         guard previousMode != mode else { return }
-        NotificationCenter.default.post(name: NetworkQualityMonitor.playbackBudgetChanged, object: nil)
         MediaPerformance.mark(
             "resource_mode from=\(previousMode.rawValue) to=\(mode.rawValue) low_power=\(isLowPowerModeEnabled) thermal=\(thermalState.rawValue)"
         )
@@ -246,10 +253,45 @@ enum ProgressiveImageStage: Int, Comparable {
     case none = 0
     case placeholder = 1
     case thumbnail = 2
-    case full = 3
+    case medium = 3
+    case full = 4
 
     static func < (lhs: ProgressiveImageStage, rhs: ProgressiveImageStage) -> Bool {
         lhs.rawValue < rhs.rawValue
+    }
+}
+
+struct ProgressiveImageDeliveryPolicy {
+    let mediumFirst: Bool
+    let mediumSatisfiesDisplay: Bool
+
+    init(hasMedium: Bool, maxPixelDimension: CGFloat?, constrained: Bool, throughput: Double?) {
+        mediumSatisfiesDisplay = hasMedium && maxPixelDimension.map { $0.isFinite && $0 > 0 && $0 <= 1280 } == true
+        mediumFirst = hasMedium && (mediumSatisfiesDisplay || constrained ||
+            throughput.map { $0.isFinite && $0 > 0 && $0 < 2_500_000 } == true)
+    }
+
+    static func mediumTimeout(throughput: Double?) -> Duration {
+        guard let throughput, throughput.isFinite, throughput > 0 else { return .seconds(8) }
+        let transferSeconds = Double(StoryMediaContract.maximumImageMediumDerivativeBytes) * 8 / throughput
+        return .seconds(min(8, max(2, transferSeconds + 1)))
+    }
+
+    @MainActor
+    static func startupURL(for item: StoryStackItem) -> URL {
+        guard item.assetKind == .image, let medium = item.playbackMediumUrl else { return item.playbackMediaUrl }
+        let network = NetworkQualityMonitor.shared
+        let policy = Self(hasMedium: true, maxPixelDimension: nil, constrained: network.isConstrained,
+            throughput: network.measuredThroughputBitsPerSecond)
+        return policy.mediumFirst ? medium : item.playbackMediaUrl
+    }
+
+    static func pixelBudget(for stage: ProgressiveImageStage, full: CGFloat?) -> CGFloat? {
+        switch stage {
+        case .full: full
+        case .medium: min(full ?? 1280, 1280)
+        default: MediaImagePixelBudget.thumbnail
+        }
     }
 }
 
@@ -260,13 +302,24 @@ final class ProgressiveImageLoader: ObservableObject {
     @Published private(set) var verticalContentOffsetFraction: CGFloat = 0
     private var generation = 0
     private var requestStage: ProgressiveImageStage = .none
+    private let cache: MediaImageCache
+    private let request = MediaImageRequest()
+
+    init(cache: MediaImageCache? = nil) { self.cache = cache ?? .shared }
+
+    func updatePurpose(_ purpose: MediaImageRequestPurpose) {
+        request.updatePurpose(purpose)
+    }
 
     func load(
         placeholderURL: URL?,
         thumbnailURL: URL?,
+        mediumURL: URL? = nil,
         fullURL: URL?,
         correctsAsymmetricTransparentPadding: Bool = false,
-        maxPixelDimension: CGFloat? = nil
+        maxPixelDimension: CGFloat? = nil,
+        deliveryPolicy: ProgressiveImageDeliveryPolicy? = nil,
+        mediumDeadline: Duration? = nil
     ) async {
         generation &+= 1
         let currentGeneration = generation
@@ -280,10 +333,16 @@ final class ProgressiveImageLoader: ObservableObject {
         verticalContentOffsetFraction = 0
         requestStage = .none
 
+        let network = NetworkQualityMonitor.shared
+        let mediumRequestDeadline = mediumDeadline ?? ProgressiveImageDeliveryPolicy.mediumTimeout(
+            throughput: network.measuredThroughputBitsPerSecond)
+        let policy = deliveryPolicy ?? ProgressiveImageDeliveryPolicy(hasMedium: mediumURL != nil && mediumURL != fullURL, maxPixelDimension: maxPixelDimension,
+            constrained: network.isConstrained, throughput: network.measuredThroughputBitsPerSecond)
         var bestStagesByURL: [URL: ProgressiveImageStage] = [:]
         for (stage, url) in [
             (ProgressiveImageStage.placeholder, placeholderURL),
             (.thumbnail, thumbnailURL),
+            (.medium, mediumURL),
             (.full, fullURL),
         ] {
             guard let url else { continue }
@@ -297,7 +356,7 @@ final class ProgressiveImageLoader: ObservableObject {
         }
 
         for candidate in bestStagesByURL.sorted(by: { $0.value < $1.value }) {
-            if let cached = MediaImageCache.shared.cachedImage(for: candidate.key, maxPixelDimension: candidate.value == .full ? maxPixelDimension : MediaImagePixelBudget.thumbnail) {
+            if let cached = cache.cachedImage(for: candidate.key, maxPixelDimension: ProgressiveImageDeliveryPolicy.pixelBudget(for: candidate.value, full: maxPixelDimension)) {
                 promote(
                     cached,
                     to: candidate.value,
@@ -307,33 +366,55 @@ final class ProgressiveImageLoader: ObservableObject {
                 )
             }
         }
-        if requestStage == .full { return }
+        if requestStage == .full || (requestStage == .medium && policy.mediumSatisfiesDisplay) { return }
 
         await withTaskGroup(of: (ProgressiveImageStage, UIImage?).self) { group in
-            for (url, candidateStage) in bestStagesByURL {
-                if MediaImageCache.shared.cachedImage(for: url, maxPixelDimension: candidateStage == .full ? maxPixelDimension : MediaImagePixelBudget.thumbnail) != nil { continue }
-                group.addTask {
-                    let loaded = await MediaImageCache.shared.loadImage(for: url, maxPixelDimension: candidateStage == .full ? maxPixelDimension : MediaImagePixelBudget.thumbnail)
-                    return (candidateStage, loaded)
+            func enqueue(_ url: URL, stage candidateStage: ProgressiveImageStage) {
+                let pixels = ProgressiveImageDeliveryPolicy.pixelBudget(for: candidateStage, full: maxPixelDimension)
+                group.addTask { [cache, request] in
+                    if candidateStage == .medium {
+                        // The intermediate is optional: one stalled request must
+                        // not spend the full retry budget before full-size fallback.
+                        // Cancelling this consumer leaves other owners untouched.
+                        let image = await withTaskGroup(of: UIImage?.self) { race in
+                            race.addTask { await cache.loadImage(for: url, maxPixelDimension: pixels, request: request) }
+                            race.addTask { try? await Task.sleep(for: mediumRequestDeadline); return nil }
+                            let result = await race.next() ?? nil
+                            race.cancelAll()
+                            return result
+                        }
+                        return (candidateStage, image)
+                    }
+                    return (candidateStage, await cache.loadImage(for: url, maxPixelDimension: pixels, request: request))
                 }
             }
-
+            let awaitsMedium = policy.mediumFirst && requestStage < .medium
+            for (url, candidateStage) in bestStagesByURL {
+                if candidateStage <= requestStage { continue }
+                if candidateStage == .medium && !awaitsMedium { continue }
+                if candidateStage == .full && awaitsMedium { continue }
+                // A cold restricted path spends its bandwidth on useful medium
+                // pixels. Inline ThumbHash and already decoded thumbnails remain immediate.
+                if candidateStage == .thumbnail && awaitsMedium { continue }
+                enqueue(url, stage: candidateStage)
+            }
             for await (candidateStage, loaded) in group {
                 guard !Task.isCancelled, currentGeneration == generation else {
                     group.cancelAll()
                     return
                 }
                 if let loaded {
-                    promote(
-                        loaded,
-                        to: candidateStage,
-                        generation: currentGeneration,
-                        startedAt: startedAt,
-                        correctsAsymmetricTransparentPadding: correctsAsymmetricTransparentPadding
-                    )
-                    if requestStage == .full {
-                        group.cancelAll()
-                    }
+                    promote(loaded, to: candidateStage, generation: currentGeneration, startedAt: startedAt,
+                        correctsAsymmetricTransparentPadding: correctsAsymmetricTransparentPadding)
+                }
+                if candidateStage == .medium && awaitsMedium,
+                   (!policy.mediumSatisfiesDisplay || loaded == nil), let fullURL {
+                    // Upgrade only after medium's request has settled. Failure
+                    // still falls back to full; old assets use the original path.
+                    enqueue(fullURL, stage: .full)
+                }
+                if requestStage == .full || (requestStage == .medium && policy.mediumSatisfiesDisplay) {
+                    group.cancelAll()
                 }
             }
         }
@@ -360,8 +441,11 @@ final class ProgressiveImageLoader: ObservableObject {
 struct ProgressiveCachedImage<Content: View, Placeholder: View>: View {
     let placeholderURL: URL?
     let thumbnailURL: URL?
+    let mediumURL: URL?
     let fullURL: URL?
+    let maxPixelDimension: CGFloat?
     let correctsAsymmetricTransparentPadding: Bool
+    let requestPurpose: MediaImageRequestPurpose
     private let content: (Image, ProgressiveImageStage, CGFloat) -> Content
     private let placeholder: () -> Placeholder
     private let onReady: (ProgressiveImageStage) -> Void
@@ -370,35 +454,42 @@ struct ProgressiveCachedImage<Content: View, Placeholder: View>: View {
     init(
         placeholderURL: URL?,
         thumbnailURL: URL?,
+        mediumURL: URL? = nil,
         fullURL: URL?,
+        maxPixelDimension: CGFloat? = nil,
         correctsAsymmetricTransparentPadding: Bool = false,
+        requestPurpose: MediaImageRequestPurpose = .visible,
         @ViewBuilder content: @escaping (Image, ProgressiveImageStage, CGFloat) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         onReady: @escaping (ProgressiveImageStage) -> Void = { _ in }
     ) {
         self.placeholderURL = placeholderURL
         self.thumbnailURL = thumbnailURL
+        self.mediumURL = mediumURL
         self.fullURL = fullURL
+        self.maxPixelDimension = maxPixelDimension
         self.correctsAsymmetricTransparentPadding = correctsAsymmetricTransparentPadding
+        self.requestPurpose = requestPurpose
         self.content = content
         self.placeholder = placeholder
         self.onReady = onReady
     }
 
     private var loadKey: String {
-        let urls = [placeholderURL, thumbnailURL, fullURL]
+        let urls = [placeholderURL, thumbnailURL, mediumURL, fullURL]
             .map { $0?.absoluteString ?? "-" }
             .joined(separator: "|")
-        return "\(urls)|correct-padding:\(correctsAsymmetricTransparentPadding)"
+        return "\(urls)|pixels:\(maxPixelDimension ?? 1920)|correct-padding:\(correctsAsymmetricTransparentPadding)"
     }
 
     private var cachedPresentation: (image: UIImage, stage: ProgressiveImageStage)? {
         for (url, stage) in [
             (fullURL, ProgressiveImageStage.full),
+            (mediumURL, .medium),
             (thumbnailURL, .thumbnail),
             (placeholderURL, .placeholder),
         ] {
-            if let image = MediaImageCache.shared.cachedImage(for: url, maxPixelDimension: stage == .full ? nil : MediaImagePixelBudget.thumbnail) {
+            if let image = MediaImageCache.shared.cachedImage(for: url, maxPixelDimension: ProgressiveImageDeliveryPolicy.pixelBudget(for: stage, full: maxPixelDimension)) {
                 return (image, stage)
             }
         }
@@ -436,12 +527,22 @@ struct ProgressiveCachedImage<Content: View, Placeholder: View>: View {
             transaction.disablesAnimations = true
         }
         .task(id: loadKey) {
+            loader.updatePurpose(requestPurpose)
             await loader.load(
                 placeholderURL: placeholderURL,
                 thumbnailURL: thumbnailURL,
+                mediumURL: mediumURL,
                 fullURL: fullURL,
-                correctsAsymmetricTransparentPadding: correctsAsymmetricTransparentPadding
+                correctsAsymmetricTransparentPadding: correctsAsymmetricTransparentPadding,
+                maxPixelDimension: maxPixelDimension
             )
+        }
+        .onAppear {
+            if let cachedPresentation { onReady(cachedPresentation.stage) }
+        }
+        .onChange(of: requestPurpose) { _, purpose in
+            // Visibility does not change image identity or clear its thumbnail.
+            loader.updatePurpose(purpose)
         }
         .onChange(of: loader.stage) { _, stage in
             guard stage != .none else { return }
@@ -474,7 +575,7 @@ struct UBEYEContextualHint: View {
 
     var body: some View {
         Label(message, systemImage: systemImage)
-            .font(.footnote.weight(.semibold))
+            .font(UBEYETypography.smallButton)
             .foregroundStyle(.white)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 14)

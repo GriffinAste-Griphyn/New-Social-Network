@@ -79,6 +79,7 @@ final class StoryComposerStore: ObservableObject {
     private var draftUploadAPI: APIClient?
     private var draftUploads: [URL: StoryDraftVideoTransfer] = [:]
     private var readyDraftUploads: [URL: StoryDraftVideoUpload] = [:]
+    private var draftImageUploads: [String: StoryDraftImageTransfer] = [:]
 
     func setUploadWhileEditing(_ enabled: Bool, api: APIClient, media: [PickedStoryMedia]) {
         preferences.set(enabled, forKey: Self.earlyUploadPreferenceKey)
@@ -97,14 +98,18 @@ final class StoryComposerStore: ObservableObject {
     private func configureEarlyUpload(_ enabled: Bool, api: APIClient, media: [PickedStoryMedia]) {
         uploadWhileEditing = enabled
         draftUploadAPI = enabled ? api : nil
-        if !enabled { for url in Array(draftUploads.keys) { discardDraftUpload(for: url, api: api) } }
+        if !enabled {
+            for url in Array(draftUploads.keys) { discardDraftUpload(for: url, api: api) }
+            for key in Array(draftImageUploads.keys) { discardDraftImageUpload(key, api: api) }
+        }
         prepareSelectionLocally(media)
     }
 
     private func discardDraftUpload(for url: URL, api: APIClient) {
         readyDraftUploads[url] = nil
         guard let entry = draftUploads.removeValue(forKey: url) else { return }
-        entry.task.cancel()
+        guard !entry.ownership.isSubmitted else { return }
+        entry.ownership.cancel()
         Task {
             if let result = try? await entry.task.value {
                 if api.authToken == entry.account, api.baseURLString == entry.origin, let session = result.upload.uploadSessionId {
@@ -134,25 +139,32 @@ final class StoryComposerStore: ObservableObject {
             await StoryUploadFileIO.remove([owned])
             return
         }
-        let ownership = StoryDraftVideoOwnership()
+        let ownership = StoryDraftVideoOwnership(clientUploadId: id, api: api)
         let task = Task { [weak self] () throws -> StoryDraftVideoUpload in
+            defer { ownership.finish() }
             var lease: VideoUploadResponse?
             do {
                 guard try await StoryUploadFileIO.hasFastStartMoov(at: owned) else { throw APIClientError.invalidResponse }
                 try Task.checkCancellation()
                 guard api.authToken == account, api.baseURLString == origin else { throw CancellationError() }
-                try await StoryUploadPermitPool.videoTransfer.acquire()
-                defer { StoryUploadPermitPool.videoTransfer.release() }
                 let upload = try await api.prepareVideoUpload(fileName: owned.lastPathComponent,
                     byteSize: prepared.byteSize, maxDurationSeconds: StoryMediaContract.maximumVideoDurationSeconds,
                     clientUploadId: id)
                 lease = upload
                 try Task.checkCancellation()
                 async let checksumWork = StoryUploadFileIO.sha256Hex(at: owned)
-                let receipt = try await api.uploadVideoFile(fileURL: owned, upload: upload,
-                    maxChunkBytes: Int64(MediaControlConfig.shared.uploadChunkBytes),
-                    attemptId: "draft-\(id)", unmeteredOnly: true,
-                    onProgress: { progress in Task { @MainActor in ownership.onProgress?(progress) } })
+                try await StoryUploadPermitPool.videoTransfer.acquire(owner: ownership)
+                let receipt: String?
+                do {
+                    receipt = try await ownership.transfer { unmeteredOnly in
+                        guard api.authToken == account, api.baseURLString == origin else { throw CancellationError() }
+                        return try await api.uploadVideoFile(fileURL: owned, upload: upload,
+                            maxChunkBytes: Int64(MediaControlConfig.shared.uploadChunkBytes),
+                            attemptId: ownership.jobID, unmeteredOnly: unmeteredOnly,
+                            onProgress: { progress in Task { @MainActor in ownership.onProgress?(progress) } })
+                    }
+                    StoryUploadPermitPool.videoTransfer.release()
+                } catch { StoryUploadPermitPool.videoTransfer.release(); throw error }
                 let checksum = try await checksumWork
                 try Task.checkCancellation()
                 guard api.authToken == account, api.baseURLString == origin,
@@ -183,6 +195,7 @@ final class StoryComposerStore: ObservableObject {
                 throw error
             }
         }
+        ownership.own(task)
         draftUploads[video.url] = StoryDraftVideoTransfer(clientUploadId: id, account: account, origin: origin,
             video: PreparedStoryVideo(url: owned, durationMs: prepared.durationMs, byteSize: prepared.byteSize,
                 strategy: prepared.strategy, inspection: prepared.inspection),
@@ -193,18 +206,23 @@ final class StoryComposerStore: ObservableObject {
 
     private func readyDraftUpload(for video: StoryVideoUpload) async -> StoryDraftVideoUpload? {
         guard let result = readyDraftUploads[video.url],
+              draftUploads[video.url]?.ownership.isCancelled == false,
               draftUploadAPI?.authToken == draftUploads[video.url]?.account,
               draftUploadAPI?.baseURLString == draftUploads[video.url]?.origin,
               let original = try? await StoryUploadFileFingerprint.read(video.url), original == result.originalFingerprint,
-              let uploaded = try? await StoryUploadFileFingerprint.read(result.video.url), uploaded == result.fingerprint else { return nil }
+              let uploaded = try? await StoryUploadFileFingerprint.read(result.video.url), uploaded == result.fingerprint,
+              draftUploadAPI?.authToken == draftUploads[video.url]?.account,
+              draftUploadAPI?.baseURLString == draftUploads[video.url]?.origin else { return nil }
         return result
     }
 
     private func transferableDraftUpload(for video: StoryVideoUpload) async -> StoryDraftVideoTransfer? {
         guard let entry = draftUploads[video.url],
+              !entry.ownership.isCancelled,
               draftUploadAPI?.authToken == entry.account, draftUploadAPI?.baseURLString == entry.origin,
               let original = try? await StoryUploadFileFingerprint.read(video.url), original == entry.originalFingerprint,
-              let uploaded = try? await StoryUploadFileFingerprint.read(entry.video.url), uploaded == entry.fingerprint else { return nil }
+              let uploaded = try? await StoryUploadFileFingerprint.read(entry.video.url), uploaded == entry.fingerprint,
+              draftUploadAPI?.authToken == entry.account, draftUploadAPI?.baseURLString == entry.origin else { return nil }
         return entry
     }
 
@@ -214,6 +232,107 @@ final class StoryComposerStore: ObservableObject {
         Task { await StoryUploadFileIO.remove([result.video.url]) }
     }
 
+    private func discardDraftImageUpload(_ key: String, api: APIClient) {
+        guard let entry = draftImageUploads.removeValue(forKey: key) else { return }
+        guard !entry.ownership.isSubmitted else { return }
+        entry.ownership.cancel()
+        Task {
+            if let result = try? await entry.task.value,
+               api.authToken == entry.account, api.baseURLString == entry.origin,
+               let session = result.upload.uploadSessionId {
+                try? await api.cancelPrivateImageUpload(clientUploadId: entry.clientUploadId, uploadSessionId: session)
+            }
+            await StoryUploadFileIO.remove([entry.fileURL])
+        }
+    }
+
+    private func startDraftImageUpload(_ image: StoryImageUpload) async {
+        guard uploadWhileEditing, let api = draftUploadAPI, let account = api.authToken,
+              MediaControlConfig.shared.storyImageUploadsAvailable,
+              NetworkQualityMonitor.shared.isConnected, !NetworkQualityMonitor.shared.isLimitedPath,
+              UBEYEResourceMonitor.shared.mode == .standard, !Task.isCancelled else { return }
+        if let old = draftImageUploads[image.sourceChecksum] {
+            if old.account == account, old.origin == api.baseURLString { return }
+            discardDraftImageUpload(image.sourceChecksum, api: api)
+        }
+        let id = UUID().uuidString.lowercased()
+        let origin = api.baseURLString
+        let owned = FileManager.default.temporaryDirectory.appendingPathComponent("story-draft-image-\(id).jpg")
+        do {
+            try await StoryUploadFileIO.write(image.data, to: owned)
+            try Task.checkCancellation()
+        } catch { await StoryUploadFileIO.remove([owned]); return }
+        let ownership = StoryDraftImageOwnership(clientUploadId: id, api: api)
+        let checksum = image.sourceChecksum
+        let byteSize = Int64(image.data.count)
+        let task = Task { [weak self] () throws -> StoryDraftImageUpload in
+            defer { ownership.finish() }
+            var lease: ImageUploadResponse?
+            do {
+                try Task.checkCancellation()
+                guard api.authToken == account, api.baseURLString == origin else { throw CancellationError() }
+                let upload = try await api.prepareImageStoryUpload(fileName: image.fileName, contentType: image.mimeType,
+                    byteSize: byteSize, displayContentType: "image/avif", clientUploadId: id)
+                lease = upload
+                guard let source = upload.source, upload.uploadSessionId != nil,
+                      byteSize <= source.maxSizeBytes else { throw APIClientError.invalidResponse }
+                try Task.checkCancellation()
+                async let pixelSize = StoryUploadFileIO.imagePixelSize(at: owned)
+                try await StoryUploadPermitPool.photoTransfer.acquire(owner: ownership)
+                do {
+                    _ = try await ownership.transfer { unmeteredOnly in
+                        guard api.authToken == account, api.baseURLString == origin else { throw CancellationError() }
+                        return try await api.uploadImageFile(owned, byteSize: byteSize, part: source, unmeteredOnly: unmeteredOnly)
+                    }
+                    StoryUploadPermitPool.photoTransfer.release()
+                } catch { StoryUploadPermitPool.photoTransfer.release(); throw error }
+                let size = await pixelSize
+                try Task.checkCancellation()
+                guard api.authToken == account, api.baseURLString == origin else { throw CancellationError() }
+                let derivative = PreparedImageDerivativeUpload(pathname: source.pathname, contentType: source.contentType,
+                    byteSize: byteSize, checksum: checksum, width: size?.width, height: size?.height)
+                let generation = api.mediaUploadSessionGeneration
+                // Optional server work is detached from receipt adoption: Post never
+                // waits for a second request or image encoding to finish.
+                Task { @MainActor in
+                    guard api.authToken == account, api.baseURLString == origin,
+                          api.mediaUploadSessionGeneration == generation,
+                          !ownership.isSubmitted else { return }
+                    try? await api.prepareDraftImage(upload: upload, source: derivative, contentMode: image.contentMode)
+                }
+                return StoryDraftImageUpload(clientUploadId: id, upload: upload, source: derivative)
+            } catch {
+                let failedLease = lease
+                Task {
+                    if !ownership.isSubmitted, api.authToken == account, api.baseURLString == origin,
+                       let session = failedLease?.uploadSessionId {
+                        try? await api.cancelPrivateImageUpload(clientUploadId: id, uploadSessionId: session)
+                    }
+                    await StoryUploadFileIO.remove([owned])
+                }
+                if self?.draftImageUploads[checksum]?.clientUploadId == id { self?.draftImageUploads[checksum] = nil }
+                throw error
+            }
+        }
+        ownership.own(task)
+        draftImageUploads[checksum] = StoryDraftImageTransfer(clientUploadId: id, account: account, accountScope: api.accountScope, origin: origin,
+            sourceChecksum: checksum, byteSize: byteSize, fileURL: owned, ownership: ownership, task: task)
+        // Observe failures immediately; the receipt is adopted only after Post.
+        Task { _ = try? await task.value }
+    }
+
+    private func imageDraftTransfer(_ image: StoryImageUpload, api: APIClient) -> StoryDraftImageTransfer? {
+        guard let transfer = draftImageUploads[image.sourceChecksum],
+              !transfer.ownership.isCancelled,
+              transfer.account == api.authToken, transfer.origin == api.baseURLString,
+              transfer.byteSize == Int64(image.data.count) else { return nil }
+        return transfer
+    }
+
+    private func finishImageDraftAdoption(_ image: StoryImageUpload) {
+        draftImageUploads[image.sourceChecksum] = nil
+    }
+
     /// Private speculative transfer respects the saved choice and unmetered-path guard.
     func prepareSelectionLocally(_ media: [PickedStoryMedia]) {
         selectionPreparationTask?.cancel()
@@ -221,15 +340,25 @@ final class StoryComposerStore: ObservableObject {
             guard case .video(let video) = item else { return nil }
             return video
         }
+        let images = media.prefix(10).compactMap { item -> StoryImageUpload? in
+            guard case .image(let image) = item else { return nil }
+            return image
+        }
+        let retainedImages = Set(images.map(\.sourceChecksum))
         let retained = Set(videos.map(\.url))
         for url in Array(localPreparations.keys) where !retained.contains(url) {
             discardLocalPreparation(for: url)
         }
         if let api = draftUploadAPI {
             for url in Array(draftUploads.keys) where !retained.contains(url) { discardDraftUpload(for: url, api: api) }
+            for key in Array(draftImageUploads.keys) where !retainedImages.contains(key) { discardDraftImageUpload(key, api: api) }
         }
         guard UBEYEResourceMonitor.shared.mode != .critical else { return }
         selectionPreparationTask = Task { [weak self] in
+            for image in images {
+                guard !Task.isCancelled, let self else { return }
+                await self.startDraftImageUpload(image)
+            }
             // Serial preparation avoids competing exports for a multi-item draft.
             for video in videos {
                 guard !Task.isCancelled, let self else { return }
@@ -253,10 +382,24 @@ final class StoryComposerStore: ObservableObject {
 
     deinit {
         selectionPreparationTask?.cancel()
-        for entry in draftUploads.values {
-            entry.task.cancel()
+        for entry in draftImageUploads.values {
             let api = draftUploadAPI
             Task { @MainActor in
+                guard !entry.ownership.isSubmitted else { return }
+                entry.ownership.cancel()
+                if let result = try? await entry.task.value, let api,
+                   api.authToken == entry.account, api.baseURLString == entry.origin,
+                   let session = result.upload.uploadSessionId {
+                    try? await api.cancelPrivateImageUpload(clientUploadId: entry.clientUploadId, uploadSessionId: session)
+                }
+                await StoryUploadFileIO.remove([entry.fileURL])
+            }
+        }
+        for entry in draftUploads.values {
+            let api = draftUploadAPI
+            Task { @MainActor in
+                guard !entry.ownership.isSubmitted else { return }
+                entry.ownership.cancel()
                 if let result = try? await entry.task.value {
                     if let api, api.authToken == entry.account, api.baseURLString == entry.origin, let session = result.upload.uploadSessionId {
                         try? await api.cancelPrivateVideoUpload(clientUploadId: entry.clientUploadId, uploadSessionId: session)
@@ -347,7 +490,7 @@ final class StoryComposerStore: ObservableObject {
         discardLocalPreparation(for: video.url)
         let task = Task { [weak self] () throws -> LocalVideoPreparation in
             guard let self else { throw CancellationError() }
-            try await StoryUploadPermitPool.videoPreparation.acquire()
+            try await StoryUploadPermitPool.videoPreparation.acquire(priority: .speculative)
             defer { StoryUploadPermitPool.videoPreparation.release() }
             let prepared = try await StoryVideoUploadNormalizer.prepare(
                 url: video.url, source: video.source, maxDurationSeconds: durationLimit,
@@ -523,64 +666,39 @@ final class StoryComposerStore: ObservableObject {
             return nil
         }
 
+        let uploadSession = api.mediaUploadSessionGeneration
         selectionPreparationTask?.cancel()
         isUploading = true
         uploadStatus = "Preparing upload"
-        var uploadResponse: StoryUploadResponse?
-        var didCreatePendingUpload = false
-
+        let pending: PendingStoryUpload
         do {
-            switch selectedMedia {
-            case .image(let upload):
-                guard MediaControlConfig.shared.storyImageUploadsAvailable else {
-                    throw APIClientError.server(
-                        "Photo uploads are temporarily unavailable. Video stories still work.",
-                        503
-                    )
-                }
-                uploadStatus = "Posting"
-                let pendingUpload = try await pendingUploads.createImageUpload(
-                    upload: upload,
-                    contentMode: upload.contentMode,
-                    draft: pendingUploadDraft,
-                    textOverlays: pendingTextOverlays,
-                    submittedAt: Date()
-                )
-                didCreatePendingUpload = true
-                onPendingUploadStarted(pendingUpload)
-                clearUploadedDraft()
-                uploadResponse = try await pendingUploads.performUpload(id: pendingUpload.id, api: api)
-            case .video(let video):
-                uploadResponse = try await uploadVideoStory(
-                    video: video,
-                    api: api,
-                    pendingUploads: pendingUploads,
-                    onPendingUploadStarted: { pendingUpload in
-                        didCreatePendingUpload = true
-                        onPendingUploadStarted(pendingUpload)
-                    }
-                )
-            }
-
-            uploadStatus = uploadResponse?.processingStatus == "ready" ? "Story posted" : "Upload complete"
-            api.invalidateMobileFeedCache()
-            api.invalidateStoryStacks(ids: ["my-story"])
-            clearUploadedDraft()
+            pending = try await createPendingUpload(
+                selectedMedia, draft: pendingUploadDraft, textOverlays: pendingTextOverlays,
+                submittedAt: Date(), pendingUploads: pendingUploads, api: api
+            )
         } catch {
+            isUploading = false
             uploadStatus = nil
-            if didCreatePendingUpload {
-                self.error = nil
-            } else {
-                self.error = error.localizedDescription
-            }
-            if let lastUploadReport {
-                MediaPerformance.mark("video_upload_failed report=\(lastUploadReport)")
-            }
+            self.error = error.localizedDescription
+            return nil
         }
 
+        // The queue now owns the media. A later completion must not touch the next draft.
+        finishSubmission()
+        guard uploadSession == api.mediaUploadSessionGeneration else { return nil }
+        onPendingUploadStarted(pending)
+        guard let response = try? await pendingUploads.performUpload(id: pending.id, api: api),
+              uploadSession == api.mediaUploadSessionGeneration else { return nil }
+        api.invalidateMobileFeedCache()
+        api.invalidateStoryStacks(ids: ["my-story"])
+        return response
+    }
+
+    private func finishSubmission() {
+        clearUploadedDraft()
         isUploading = false
-        if self.selectedMedia == nil { prepareSelectionLocally([]) }
-        return uploadResponse
+        prepareSelectionLocally([])
+        uploadStatus = nil
     }
 
     func uploadBatch(
@@ -606,8 +724,9 @@ final class StoryComposerStore: ObservableObject {
         selectionPreparationTask?.cancel()
         isUploading = true
         let submittedAt = Date()
+        let uploadSession = api.mediaUploadSessionGeneration
         let batchId = UUID().uuidString.lowercased()
-        pendingUploads.beginBatch(batchId, totalCount: media.count)
+        pendingUploads.beginBatch(batchId, totalCount: media.count, api: api)
         var stagedUploads: [PendingStoryUpload] = []
         var failedPreparationCount = 0
         let transfers = StoryBatchTransferQueue(maxConcurrentPhotos:
@@ -616,9 +735,10 @@ final class StoryComposerStore: ObservableObject {
         let batchTextOverlays = pendingTextOverlays
 
         for (offset, item) in media.enumerated() {
+            guard uploadSession == api.mediaUploadSessionGeneration else { break }
             uploadStatus = "Saving your stories…"
             do {
-                let pendingUpload = try await createPendingBatchUpload(
+                let pendingUpload = try await createPendingUpload(
                     item,
                     batchId: batchId,
                     batchPosition: offset + 1,
@@ -626,22 +746,22 @@ final class StoryComposerStore: ObservableObject {
                     draft: batchDraft,
                     textOverlays: batchTextOverlays,
                     submittedAt: submittedAt,
-                    pendingUploads: pendingUploads
+                    pendingUploads: pendingUploads, api: api
                 )
                 stagedUploads.append(pendingUpload)
                 // The durable manifest owns this item before network work starts.
                 // Prepared metadata is resolved by the upload store after the
                 // original and draft have become durable.
-                transfers.enqueue(assetKind: pendingUpload.assetKind) { beforeCompletion in
+                transfers.enqueueStages(assetKind: pendingUpload.assetKind) { transferStages, beforeCompletion in
                     do {
                         let response = try await pendingUploads.performUpload(
                             id: pendingUpload.id,
                             api: api,
+                            transferStages: transferStages,
                             beforeCompletion: beforeCompletion
                         )
-                        // Root's registration callback navigates home. Keep the
-                        // producer visible until every selected item is staged.
                         transfers.registerAfterPreparation {
+                            guard uploadSession == api.mediaUploadSessionGeneration else { return }
                             onUploadRegistered(response)
                         }
                     } catch {
@@ -671,10 +791,7 @@ final class StoryComposerStore: ObservableObject {
             return false
         }
 
-        clearUploadedDraft()
-        isUploading = false
-        prepareSelectionLocally([])
-        uploadStatus = nil
+        finishSubmission()
         onPendingBatchStarted()
         transfers.finishPreparation()
 
@@ -687,16 +804,17 @@ final class StoryComposerStore: ObservableObject {
         return true
     }
 
-    private func createPendingBatchUpload(
+    private func createPendingUpload(
         _ media: PickedStoryMedia,
-        batchId: String,
-        batchPosition: Int,
-        batchCount: Int,
+        batchId: String? = nil,
+        batchPosition: Int? = nil,
+        batchCount: Int? = nil,
         draft: PendingStoryUploadDraft,
         textOverlays: [StoryTextOverlay],
         submittedAt: Date,
-        pendingUploads: PendingStoryUploadStore
+        pendingUploads: PendingStoryUploadStore, api: APIClient
     ) async throws -> PendingStoryUpload {
+        let uploadSession = api.mediaUploadSessionGeneration
         switch media {
         case .image(let upload):
             guard MediaControlConfig.shared.storyImageUploadsAvailable else {
@@ -705,26 +823,30 @@ final class StoryComposerStore: ObservableObject {
                     503
                 )
             }
-            return try await pendingUploads.createImageUpload(
+            let pending = try await pendingUploads.createImageUpload(
                 upload: upload,
                 contentMode: upload.contentMode,
+                draftTransfer: imageDraftTransfer(upload, api: api),
                 draft: draft,
                 textOverlays: textOverlays,
                 submittedAt: submittedAt,
                 batchId: batchId,
                 batchPosition: batchPosition,
-                batchCount: batchCount
+                batchCount: batchCount, api: api
             )
+            finishImageDraftAdoption(upload)
+            return pending
         case .video(let video):
             let draftUpload = await readyDraftUpload(for: video)
             let transfer = draftUpload == nil ? await transferableDraftUpload(for: video) : nil
             let localReady = await preparedVideoIfReady(for: video)
             let ready = draftUpload?.video ?? transfer?.video ?? localReady
+            guard uploadSession == api.mediaUploadSessionGeneration else { throw CancellationError() }
             let pending = try await pendingUploads.createSubmittedVideoUpload(
                 sourceURL: video.url, source: video.source, preparedVideo: ready,
                 draftUpload: draftUpload, draftTransfer: transfer,
                 draft: draft, textOverlays: textOverlays, submittedAt: submittedAt,
-                batchId: batchId, batchPosition: batchPosition, batchCount: batchCount
+                batchId: batchId, batchPosition: batchPosition, batchCount: batchCount, api: api
             )
             if draftUpload != nil { finishDraftAdoption(for: video.url) }
             else if transfer != nil { draftUploads[video.url] = nil; readyDraftUploads[video.url] = nil }
@@ -733,30 +855,6 @@ final class StoryComposerStore: ObservableObject {
             await StoryUploadFileIO.remove([video.url])
             return pending
         }
-    }
-
-    private func uploadVideoStory(
-        video: StoryVideoUpload, api: APIClient, pendingUploads: PendingStoryUploadStore,
-        onPendingUploadStarted: (PendingStoryUpload) -> Void
-    ) async throws -> StoryUploadResponse {
-        let submittedAt = Date()
-        let draftUpload = await readyDraftUpload(for: video)
-        let transfer = draftUpload == nil ? await transferableDraftUpload(for: video) : nil
-        let localReady = await preparedVideoIfReady(for: video)
-        let ready = draftUpload?.video ?? transfer?.video ?? localReady
-        let pending = try await pendingUploads.createSubmittedVideoUpload(
-            sourceURL: video.url, source: video.source, preparedVideo: ready,
-            draftUpload: draftUpload, draftTransfer: transfer,
-            draft: pendingUploadDraft, textOverlays: pendingTextOverlays, submittedAt: submittedAt
-        )
-        if draftUpload != nil { finishDraftAdoption(for: video.url) }
-        else if transfer != nil { draftUploads[video.url] = nil; readyDraftUploads[video.url] = nil }
-        else if let api = draftUploadAPI { discardDraftUpload(for: video.url, api: api) }
-        discardLocalPreparation(for: video.url)
-        await StoryUploadFileIO.remove([video.url])
-        onPendingUploadStarted(pending)
-        clearUploadedDraft()
-        return try await pendingUploads.performUpload(id: pending.id, api: api)
     }
 
     private func videoThumbnailData(

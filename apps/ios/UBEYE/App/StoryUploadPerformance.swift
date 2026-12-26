@@ -134,7 +134,23 @@ struct StoryAdaptiveEncodingContext {
 }
 
 enum StoryUploadRecoveryPolicy {
+    static func shouldResumeCompletion(_ error: Error) -> Bool {
+        guard case let APIClientError.server(message, status) = error, status == 409 else { return false }
+        return [
+            "Could not reserve this provider upload. Prepare a new upload.",
+            "This upload already has a story. Resume its original upload session.",
+            "This upload is already being completed. Retry shortly."
+        ].contains(message)
+    }
+
     static func isTransient(_ error: Error) -> Bool {
+        if case APIClientError.uploadResponse = error { return MediaUploadRetryPolicy.isRetryable(error) }
+        if case let APIClientError.server(_, status) = error, status == 503 {
+            return true
+        }
+        if case let APIClientError.server(message, status) = error, status == 409 {
+            return message == "This upload is already being completed. Retry shortly."
+        }
         guard let error = error as? URLError else { return error is CancellationError }
         return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
                 .dnsLookupFailed, .notConnectedToInternet, .internationalRoamingOff,

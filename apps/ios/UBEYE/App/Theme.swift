@@ -14,11 +14,27 @@ extension Color {
     static let ubeyeInk = Color(red: 15 / 255, green: 16 / 255, blue: 20 / 255)
     static let ubeyeMuted = Color(red: 107 / 255, green: 114 / 255, blue: 128 / 255)
     static let ubeyeSubtle = Color(red: 246 / 255, green: 247 / 255, blue: 249 / 255)
-    static let ubeyeBackground = Color(red: 250 / 255, green: 250 / 255, blue: 251 / 255)
+    static let ubeyeBackground = Color.white
     static let ubeyePanel = Color.white
     static let ubeyeBorder = Color(red: 229 / 255, green: 231 / 255, blue: 235 / 255)
+    static let ubeyeDivider = Color.ubeyeBorder.opacity(0.55)
     static let ubeyeYellow = Color(red: 253 / 255, green: 224 / 255, blue: 71 / 255)
     static let ubeyePurple = Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255)
+}
+
+/// Size and spacing carry the hierarchy. Keep small text and controls at regular weight.
+/// Semantic text styles preserve Dynamic Type and the system Bold Text preference.
+enum UBEYETypography {
+    static let title: Font = .title2.weight(.regular)
+    static let hero: Font = .largeTitle.weight(.light)
+    static let metric: Font = .title.weight(.light)
+    static let sectionTitle: Font = .subheadline.weight(.regular)
+    static let rowTitle: Font = .body.weight(.regular)
+    static let body: Font = .body.weight(.light)
+    static let secondary: Font = .subheadline.weight(.light)
+    static let caption: Font = .caption.weight(.regular)
+    static let button: Font = .subheadline.weight(.regular)
+    static let smallButton: Font = .footnote.weight(.regular)
 }
 
 enum UBEYEMetrics {
@@ -146,6 +162,7 @@ extension View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.ubeyeBackground.ignoresSafeArea())
             .foregroundStyle(Color.ubeyeInk)
+            .font(UBEYETypography.body)
     }
 
     func ubeyeCard(cornerRadius: CGFloat = 8) -> some View {
@@ -154,7 +171,7 @@ extension View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(Color.ubeyeBorder.opacity(0.85), lineWidth: 1)
+                    .stroke(Color.ubeyeDivider, lineWidth: 0.5)
             )
     }
 
@@ -169,7 +186,7 @@ extension View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(Color.black.opacity(0.08), lineWidth: 1)
             )
-            .shadow(color: .black.opacity(0.10), radius: 12, x: 0, y: 6)
+            .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
     }
 }
 
@@ -181,12 +198,12 @@ struct EmptyStateView: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: systemImage)
-                .font(.system(size: 28, weight: .semibold))
+                .font(.system(size: 28, weight: .regular))
                 .foregroundStyle(Color.ubeyeRed)
             Text(title)
-                .font(.headline)
+                .font(UBEYETypography.rowTitle)
             Text(message)
-                .font(.subheadline)
+                .font(UBEYETypography.secondary)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(Color.ubeyeMuted)
         }
@@ -270,10 +287,11 @@ struct PrimaryButton: View {
                         .tint(.white)
                 }
                 Text(title)
-                    .fontWeight(.semibold)
+                    .font(UBEYETypography.button)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 50)
+            .padding(.vertical, 14)
+            .frame(minHeight: 50)
             .background(isDisabled ? Color.ubeyeMuted.opacity(0.45) : Color.ubeyeNavy)
             .clipShape(Capsule())
             .foregroundStyle(.white)
@@ -305,10 +323,9 @@ struct CircleIconButton: View {
             action()
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 18, weight: .regular))
                 .frame(width: 36, height: 36)
                 .foregroundStyle(Color.ubeyeInk)
-                .background(Color.ubeyeSubtle, in: Circle())
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -351,7 +368,7 @@ struct RemoteAvatar: View {
         ZStack {
             Circle().fill(Color.ubeyeRed)
             Text(initials)
-                .font(.system(size: max(11, size * 0.32), weight: .black))
+                .font(.system(size: max(11, size * 0.32), weight: .regular))
                 .foregroundStyle(.white)
         }
     }
@@ -409,7 +426,7 @@ struct UBEYEPill: View {
             }
             Text(title)
         }
-        .font(.caption.weight(.bold))
+        .font(UBEYETypography.caption)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .foregroundStyle(tint)
@@ -426,7 +443,7 @@ struct InlineNotice: View {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                 .foregroundStyle(isError ? Color.ubeyeRed : Color.green)
             Text(message)
-                .font(.subheadline)
+                .font(UBEYETypography.secondary)
                 .foregroundStyle(Color.ubeyeInk)
             Spacer(minLength: 0)
         }
@@ -442,13 +459,20 @@ struct InlineNotice: View {
 
 struct StoryPressPrewarmModifier: ViewModifier {
     let action: () -> Void
+    let onCancel: () -> Void
     @State private var didPrewarmCurrentPress = false
+    @State private var abandonedPress = false
 
     func body(content: Content) -> some View {
         content.simultaneousGesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !didPrewarmCurrentPress else {
+                .onChanged { value in
+                    if abs(value.translation.width) > 10 || abs(value.translation.height) > 10 {
+                        if !abandonedPress { onCancel() }
+                        abandonedPress = true
+                        return
+                    }
+                    guard !didPrewarmCurrentPress, !abandonedPress else {
                         return
                     }
                     didPrewarmCurrentPress = true
@@ -457,13 +481,14 @@ struct StoryPressPrewarmModifier: ViewModifier {
                 }
                 .onEnded { _ in
                     didPrewarmCurrentPress = false
+                    abandonedPress = false
                 }
         )
     }
 }
 
 extension View {
-    func storyPressPrewarm(_ action: @escaping () -> Void) -> some View {
-        modifier(StoryPressPrewarmModifier(action: action))
+    func storyPressPrewarm(_ action: @escaping () -> Void, onCancel: @escaping () -> Void = {}) -> some View {
+        modifier(StoryPressPrewarmModifier(action: action, onCancel: onCancel))
     }
 }

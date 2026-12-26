@@ -663,7 +663,7 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
     }
 
     @MainActor
-    func testBackgroundTusDelegateContinuesMultipleChunksWithoutForegroundLoop() async throws {
+    func testBackgroundTusDelegateCoalescesRemainingBytesWithoutForegroundLoop() async throws {
         let chunk = TusUploadChunkPolicy.minimum
         let total = chunk * 2 + 19
         let sourceURL = FileManager.default.temporaryDirectory.appendingPathComponent("tus-delegate-\(UUID()).mp4")
@@ -679,10 +679,11 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
             recorder.append(request)
             let offset = Int64(request.value(forHTTPHeaderField: "Upload-Offset")!)!
             return (HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil,
-                headerFields: ["Upload-Offset": String(min(total, offset + chunk))])!, Data())
+                headerFields: ["Upload-Offset": String(offset == 0 ? chunk : total)])!, Data())
         }
         defer { mockSession.invalidateAndCancel() }
         let transport = BackgroundTusUploadTransport(configuration: mockSession.configuration)
+        defer { transport.invalidateAndCancel() }
         let uploadURL = URL(string: "https://upload.example.test/delegate")!
         var request = URLRequest(url: uploadURL)
         request.httpMethod = "PATCH"
@@ -690,14 +691,14 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
         let (_, response) = try await transport.upload(request: request, bodyFileURL: bodyURL,
             chain: .init(sourceURL: sourceURL, uploadURL: uploadURL, totalBytes: total,
                          offset: 0, length: chunk, limit: chunk, bufferBytes: 262_144))
-        XCTAssertEqual(recorder.requests.map { $0.value(forHTTPHeaderField: "Upload-Offset") }, ["0", String(chunk), String(chunk * 2)])
+        XCTAssertEqual(recorder.requests.map { $0.value(forHTTPHeaderField: "Upload-Offset") }, ["0", String(chunk)])
         XCTAssertEqual((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Upload-Offset"), String(total))
         XCTAssertFalse(FileManager.default.fileExists(atPath: bodyURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sourceURL.path))
     }
 
     @MainActor
-    func testAdaptiveBackgroundTusDelegateUsesMeasuredChunkSize() async throws {
+    func testBackgroundTusDelegateAvoidsAdaptiveSmallTaskScheduling() async throws {
         let chunk = TusUploadChunkPolicy.minimum
         let total = chunk * 3 + 19
         let sourceURL = FileManager.default.temporaryDirectory.appendingPathComponent("adaptive-chain-\(UUID()).mp4")
@@ -710,12 +711,13 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
             recorder.append(request)
             Thread.sleep(forTimeInterval: 0.15)
             let offset = Int64(request.value(forHTTPHeaderField: "Upload-Offset")!)!
-            let length = offset == 0 ? chunk : offset == chunk ? chunk * 2 : 19
+            let length = offset == 0 ? chunk : total - offset
             return (HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil,
                 headerFields: ["Upload-Offset": String(offset + length)])!, Data())
         }
         defer { mockSession.invalidateAndCancel() }
         let transport = BackgroundTusUploadTransport(configuration: mockSession.configuration)
+        defer { transport.invalidateAndCancel() }
         let controller = AdaptiveTusChunkController(maximum: chunk * 4, initial: chunk, enabled: true)
         let url = URL(string: "https://upload.example.test/adaptive-delegate")!
         var request = URLRequest(url: url)
@@ -723,7 +725,7 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
         let (_, response) = try await transport.upload(request: request, bodyFileURL: bodyURL,
             chain: .init(sourceURL: sourceURL, uploadURL: url, totalBytes: total,
                 offset: 0, length: chunk, limit: chunk, bufferBytes: 262_144, controller: controller))
-        XCTAssertEqual(recorder.requests.map { $0.value(forHTTPHeaderField: "Upload-Offset") }, ["0", String(chunk), String(chunk * 3)])
+        XCTAssertEqual(recorder.requests.map { $0.value(forHTTPHeaderField: "Upload-Offset") }, ["0", String(chunk)])
         XCTAssertEqual((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Upload-Offset"), String(total))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sourceURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: bodyURL.path))
@@ -990,7 +992,7 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
     }
 
     @MainActor
-    func testMultipartUploadResumesOnlyMissingPartsAfterFailure() async throws {
+    func testMultipartUploadResumesOnlyMissingPartsAfterFailureAndNetworkConfigurationChange() async throws {
         let sourceURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("blob-multipart-resume-\(UUID().uuidString).mp4")
         FileManager.default.createFile(atPath: sourceURL.path, contents: nil)
@@ -1070,7 +1072,16 @@ final class StoryVideoUploadPipelineTests: XCTestCase {
         } catch {
             XCTAssertEqual((error as? APIClientError)?.statusCode, 400)
         }
-        _ = try await api.uploadVideoFile(fileURL: sourceURL, upload: upload)
+        let resumedAPI = APIClient(session: session, tusChunkUploader: { request, fileURL in
+            partRecorder.append(request)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-mpu-part-number"), "3")
+            let size = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber
+            XCTAssertEqual(size?.int64Value, 5 * 1024 * 1024, "Resumption keeps the acknowledged MPU geometry")
+            return (Data("{\"etag\":\"etag-3\"}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200,
+                httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+        }, blobMultipartThresholdBytes: 32 * 1024 * 1024,
+           blobMultipartPartBytes: 10 * 1024 * 1024, blobMultipartConcurrency: 1)
+        _ = try await resumedAPI.uploadVideoFile(fileURL: sourceURL, upload: upload)
 
         XCTAssertEqual(
             partRecorder.requests.compactMap {

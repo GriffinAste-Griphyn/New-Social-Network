@@ -19,13 +19,16 @@ struct MediaWorkBudget: Equatable {
 
     static func resolve(uploading: Bool, connected: Bool, visiblePlayback: Bool,
         buffering: Bool, constrained: Bool, resourceLimited: Bool, throughput: Double?,
-        configured: MediaWorkBudget) -> MediaWorkBudget {
+        configured: MediaWorkBudget, starting: Bool = false, bufferedAhead: Double = 0) -> MediaWorkBudget {
         guard connected else { return .zero }
         let players = StoryPreheatPolicy.concurrentUploadPlayerLimit(configured: configured.players,
             uploading: uploading, visiblePlayback: visiblePlayback, buffering: buffering,
             constrained: constrained, resourceLimited: resourceLimited, throughput: throughput)
         let suspendDistant = uploading || buffering || resourceLimited || constrained
-        return MediaWorkBudget(players: players,
+        let nearest = StoryPreheatPolicy.startupPlayerLimit(configured: configured.players,
+            starting: starting, uploading: uploading, constrained: constrained,
+            resourceLimited: resourceLimited, throughput: throughput, bufferedAhead: bufferedAhead)
+        return MediaWorkBudget(players: max(players, nearest),
             images: uploading || buffering ? 0 : max(0, configured.images),
             stacks: uploading || buffering ? 0 : max(0, configured.stacks),
             persistentVideos: suspendDistant ? 0 : max(0, configured.persistentVideos),
@@ -72,20 +75,58 @@ final class NetworkQualityMonitor: ObservableObject {
     static let playbackBudgetChanged = Notification.Name("ubeye.playbackBudgetChanged")
     private var throughputHistory = PlaybackThroughputHistory()
     private var recoveryHistory = PlaybackRecoveryHistory()
+    private enum ActivePlaybackPhase { case starting, playing, buffering }
     private var activePlaybackIdentity: String?
-    private(set) var isActivePlaybackBuffering = false
+    private var activePlaybackPhase: ActivePlaybackPhase?
+    private var startupBufferedAhead: Double = 0
+    var allowsNearestStartupPreparation: Bool { activePlaybackPhase == .starting && workBudget.players > 0 }
+
+    func recordStartupBuffer(identity: String, seconds: Double) {
+        guard activePlaybackIdentity == identity, activePlaybackPhase == .starting else { return }
+        let previous = allowsNearestStartupPreparation
+        startupBufferedAhead = seconds.isFinite ? max(0, seconds) : 0
+        if previous != allowsNearestStartupPreparation {
+            NotificationCenter.default.post(name: Self.playbackBudgetChanged, object: nil)
+        }
+    }
+    var isActivePlaybackBuffering: Bool { activePlaybackPhase == .starting || activePlaybackPhase == .buffering }
+
+    func beginActivePlayback(identity: String, recovering: Bool = false) {
+        updateActivePlayback(identity: identity, phase: recovering ? .buffering : .starting)
+    }
 
     func setActivePlayback(identity: String, buffering: Bool) {
-        let changed = isActivePlaybackBuffering != buffering || activePlaybackIdentity != identity
+        updateActivePlayback(identity: identity, phase: buffering ? .buffering : .playing)
+    }
+
+    private func updateActivePlayback(identity: String, phase: ActivePlaybackPhase) {
+        let changed = activePlaybackPhase != phase || activePlaybackIdentity != identity
+        if activePlaybackIdentity != identity || phase != .starting { startupBufferedAhead = 0 }
         activePlaybackIdentity = identity
-        isActivePlaybackBuffering = buffering
+        activePlaybackPhase = phase
         if changed { NotificationCenter.default.post(name: Self.playbackBudgetChanged, object: nil) }
+    }
+
+    func isStartingPlayback(identity: String) -> Bool {
+        activePlaybackIdentity == identity && activePlaybackPhase == .starting
+    }
+
+    func isHealthyPlayback(identity: String) -> Bool {
+        activePlaybackIdentity == identity && activePlaybackPhase == .playing
+    }
+
+    var preservesNearestPreparation: Bool {
+        StoryPreheatPolicy.preservesNearestDuringStartup(starting: activePlaybackPhase == .starting,
+            connected: isConnected, uploading: StoryUploadPriority.shared.isUploading,
+            lowDataMode: isConstrained, resourceLimited: playerPreparationMode != .standard,
+            throughput: measuredThroughputBitsPerSecond)
     }
 
     func clearActivePlayback(identity: String?) {
         guard identity == activePlaybackIdentity else { return }
         activePlaybackIdentity = nil
-        isActivePlaybackBuffering = false
+        activePlaybackPhase = nil
+        startupBufferedAhead = 0
         NotificationCenter.default.post(name: Self.playbackBudgetChanged, object: nil)
     }
 
@@ -125,10 +166,12 @@ final class NetworkQualityMonitor: ObservableObject {
             resourceLimited: UBEYEResourceMonitor.shared.mode != .standard,
             throughput: measuredThroughputBitsPerSecond,
             configured: MediaWorkBudget(players: retainedPreparedPlayerLimit,
-                images: config.imagePreheatLimit(isLimited: shouldLimitPreheating),
+                images: UBEYEResourceMonitor.shared.mode == .critical ? 0 :
+                    config.imagePreheatLimit(isLimited: shouldLimitPreheating),
                 stacks: config.stackPreheatLimit(isLimited: shouldLimitPreheating),
                 persistentVideos: config.persistentVideoPreheatLimit(isLimited: shouldLimitPreheating),
-                offlineHLS: config.offlineHLSPreheatLimit(isLimited: shouldLimitPreheating)))
+                offlineHLS: config.offlineHLSPreheatLimit(isLimited: shouldLimitPreheating)),
+            starting: activePlaybackPhase == .starting, bufferedAhead: startupBufferedAhead)
     }
 
     var imagePreheatLimit: Int { workBudget.images }
@@ -137,10 +180,26 @@ final class NetworkQualityMonitor: ObservableObject {
     var persistentVideoPreheatLimit: Int { workBudget.persistentVideos }
     var offlineHLSPreheatLimit: Int { workBudget.offlineHLS }
 
+    var playerPreparationMode: UBEYEAdaptiveMode {
+        let resources = UBEYEResourceMonitor.shared
+        return StoryPreheatPolicy.preparationMode(lowDataMode: isConstrained,
+            lowPowerMode: resources.isLowPowerModeEnabled, thermalState: resources.thermalState,
+            memoryPressure: resources.hasRecentMemoryPressure, throughput: measuredThroughputBitsPerSecond)
+    }
+
     // Retention is independent of permission to start speculative work.
     var retainedPreparedPlayerLimit: Int {
-        let configured = MediaControlConfig.shared.preparedPlayerLimit(isLimited: shouldLimitPreheating)
-        return min(configured, StoryPreheatPolicy.playerLimit(throughput: measuredThroughputBitsPerSecond, isLimited: shouldLimitPreheating))
+        let limited = playerPreparationMode != .standard
+        let configured = MediaControlConfig.shared.preparedPlayerLimit(isLimited: limited)
+        return min(configured, StoryPreheatPolicy.playerLimit(throughput: measuredThroughputBitsPerSecond,
+            isLimited: limited, isMetered: isCellular || isExpensive))
+    }
+
+    var preparationConcurrencyLimit: Int {
+        StoryPreparationAdmissionPolicy.concurrency(admitted: retainedPreparedPlayerLimit,
+            throughput: measuredThroughputBitsPerSecond, metered: isCellular || isExpensive,
+            uploading: StoryUploadPriority.shared.isUploading,
+            resourceLimited: playerPreparationMode != .standard)
     }
 
     var offlineHLSCacheMaxAssets: Int {
@@ -182,8 +241,15 @@ final class NetworkQualityMonitor: ObservableObject {
 
     func recordPlaybackObservation(observedBitrate: Double, stalls: Int) {
         let previousLimit = workBudget
+        let previousRetention = retainedPreparedPlayerLimit
+        let previousConcurrency = preparationConcurrencyLimit
+        let previouslyPreservedNearest = preservesNearestPreparation
         throughputHistory.record(bitsPerSecond: observedBitrate, stalls: stalls)
-        if previousLimit != workBudget {
+        // Starting playback has a zero admission budget, but a slowdown must
+        // still revoke its retained transfer. Concurrency has a separate threshold
+        // from retained depth and must adapt without waiting for another swipe.
+        if previousLimit != workBudget || previousRetention != retainedPreparedPlayerLimit ||
+            previousConcurrency != preparationConcurrencyLimit || previouslyPreservedNearest != preservesNearestPreparation {
             NotificationCenter.default.post(name: Self.playbackBudgetChanged, object: nil)
         }
     }
@@ -203,7 +269,8 @@ final class NetworkQualityMonitor: ObservableObject {
         throughputHistory.recent()
     }
 
-    private init() {
+    init(startsMonitoring: Bool = true) {
+        guard startsMonitoring else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
                 guard let self else { return }

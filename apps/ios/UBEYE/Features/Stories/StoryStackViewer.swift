@@ -15,25 +15,27 @@ private struct StoryDismissBackdrop: View {
 
 struct StoryStackViewer: View {
     let route: StoryRoute
+    @EnvironmentObject private var deletions: StoryDeletionStore
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var mediaEngine: MediaEngine
     @EnvironmentObject private var pendingStoryUploads: PendingStoryUploadStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @ObservedObject private var resourceMonitor = UBEYEResourceMonitor.shared
     @StateObject private var store = StoryStackStore()
+    @State private var storyLoadAttempt = 0
     @State private var storyTimerState = StoryTimerState()
     @State private var index = 0
     @State private var timedStoryId: String?
     @State private var videoReadyItemId: String?
+    @State private var pendingPreviewCompletion: StoryCompletionTrigger?
     @State private var pendingFinishedItemId: String?
     @State private var didFinishCurrentItem = false
-    @State private var deleteConfirmationItem: StoryStackItem?
-    @State private var isDeleteConfirmationPresented = false
     @State private var reportingItem: StoryStackItem?
     @State private var ownerSheet: StoryOwnerSheet?
     @State private var confirmationDismissTask: Task<Void, Never>?
@@ -43,14 +45,13 @@ struct StoryStackViewer: View {
     @State private var keyboardHeight: CGFloat = 0
     @State private var mediaPreparationTask: Task<Void, Never>?
     @State private var pendingTransitionMeasurement: StoryTransitionMeasurement?
+    @State private var imageReadiness = StoryImageReadinessMeasurements()
     @State private var interactionLatencyTracker = StoryInteractionLatencyTracker()
     @State private var gestureState = StoryViewerGestureState()
     @State private var viewportHeight: CGFloat = 844
     @State private var isChromeVisible = true
     @State private var showsReactionBurst = false
     @State private var reactionBurstTask: Task<Void, Never>?
-    @State private var pendingDeletion: PendingStoryDeletion?
-    @State private var deletionCommitTask: Task<Void, Never>?
     @State private var showsGestureHint = false
     @State private var gestureHintDismissTask: Task<Void, Never>?
     @State private var keyboardRequestStartedAt: Date?
@@ -87,10 +88,14 @@ struct StoryStackViewer: View {
 
                 if isClearingCompletedStory {
                     Color.black
-                } else if store.isLoading && store.stack == nil {
+                } else if store.isLoading && store.stack?.items[safe: index] == nil {
                     StoryViewerLoadingPlaceholder()
                 } else if let error = store.error, store.stack == nil {
-                    EmptyStateView(title: "Story unavailable", message: error, systemImage: "exclamationmark.triangle")
+                    StoryViewerUnavailableState(
+                        message: store.isStoryUnavailable ? "This story is no longer available." : error,
+                        retry: store.isStoryUnavailable ? nil : { retryStoryLoad() },
+                        close: { dismissStoryFromSwipe(item: nil) }
+                    )
                         .padding()
                 } else if let stack = store.stack, let item = stack.items[safe: index] {
                     let canvasLayout = StoryCanvasLayout(
@@ -112,6 +117,7 @@ struct StoryStackViewer: View {
                             canvasLayout,
                             cornerRadius: storyCanvasCornerRadius
                         )
+                        .allowsHitTesting(false)
                         .onAppear {
                             store.markActiveItem(item)
                             startStoryTimerIfNeeded(for: item)
@@ -128,6 +134,18 @@ struct StoryStackViewer: View {
 
                     tapNavigationOverlay(item: item, viewportSize: proxy.size, safeAreaInsets: safeAreaInsets)
                         .frame(width: proxy.size.width, height: proxy.size.height)
+
+                    // Links must be siblings above the navigation hit regions. A
+                    // zIndex inside the media buffer cannot lift them above those
+                    // regions. Keep the same canvas geometry and only render the
+                    // active item's overlays so buffered stories cannot intercept taps.
+                    storyCanvasOverlay(item)
+                        .id(item.id)
+                        .storyCanvasFrame(
+                            canvasLayout,
+                            cornerRadius: storyCanvasCornerRadius
+                        )
+                        .animation(nil, value: index)
 
                     storyChromeScrim(stack: stack)
                         .frame(width: proxy.size.width, height: proxy.size.height)
@@ -183,6 +201,34 @@ struct StoryStackViewer: View {
                     // Resolve the slide once before media-specific transactions.
                     .geometryGroup()
                     .offset(y: max(gestureState.verticalDragOffset, 0))
+                } else if !store.isLoading {
+                    StoryViewerUnavailableState(
+                        message: "This story is no longer available.",
+                        retry: nil,
+                        close: { dismissStoryFromSwipe(item: nil) }
+                    )
+                    .padding()
+                }
+
+                // Exit controls must exist before a story loads and survive
+                // missing stories, empty stacks and failed requests.
+                if !isClearingCompletedStory, store.stack?.items[safe: index] == nil {
+                    Button {
+                        dismissStoryFromSwipe(item: nil)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 18, weight: .regular))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close stories")
+                    .accessibilityIdentifier("story-viewer-close")
+                    .padding(.trailing, 16)
+                    .padding(.top, max(safeAreaInsets.top + 10, topChromeMinimumInset))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .zIndex(40)
                 }
 
                 if showsGestureHint {
@@ -202,8 +248,8 @@ struct StoryStackViewer: View {
                     .zIndex(20)
                 }
 
-                if pendingDeletion != nil {
-                    storyDeletionUndoToast
+                if deletions.undoableEntry != nil || deletions.failedEntry != nil {
+                    StoryDeletionNotice()
                         .padding(.horizontal, 16)
                         .padding(.bottom, max(safeAreaInsets.bottom + 22, 34))
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -227,6 +273,9 @@ struct StoryStackViewer: View {
         .ignoresSafeArea(.container, edges: .all)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .contentShape(Rectangle())
+        .accessibilityAction(.escape) {
+            dismissStoryFromSwipe(item: store.stack?.items[safe: index])
+        }
         .presentationBackground(.clear)
         .onAppear {
             mediaEngine.storyViewerDidAppear(storyId: route.id)
@@ -234,7 +283,7 @@ struct StoryStackViewer: View {
             InteractionFrameMonitor.shared.start(surface: "story_viewer")
             UBEYEFeedback.prepare(.selection)
         }
-        .task {
+        .task(id: storyLoadAttempt) {
             let storyOpenMetadata = "id=\(route.id) source=\(String(describing: route.source))"
             let stackLoadInterval = MediaPerformance.beginInterval("story_open phase=stack_load \(storyOpenMetadata)")
             await store.load(
@@ -318,6 +367,21 @@ struct StoryStackViewer: View {
                 resetStoryTimer(for: refreshedItem)
             }
         }
+        .onChange(of: store.stack?.items.map(\.id) ?? []) { _, ids in
+            guard let resolved = StoryStackRefreshPolicy.resolvedIndex(
+                activeItemID: timedStoryId, previousIndex: index, itemIDs: ids
+            ), let item = store.stack?.items[safe: resolved] else { return }
+            index = resolved
+            store.markActiveItem(item)
+            startStoryTimerIfNeeded(for: item)
+        }
+        .onChange(of: store.isPreviewStack) { _, isPreview in
+            guard !isPreview, let trigger = pendingPreviewCompletion,
+                  let item = store.stack?.items[safe: index],
+                  item.id == pendingFinishedItemId else { return }
+            pendingPreviewCompletion = nil
+            finishCurrentItem(item, trigger: trigger)
+        }
         .onChange(of: store.replyConfirmation) { _, confirmation in
             scheduleConfirmationDismiss(for: confirmation)
         }
@@ -359,6 +423,7 @@ struct StoryStackViewer: View {
             storyTimerState.stop()
             mediaPreparationTask?.cancel()
             mediaPreparationTask = nil
+            imageReadiness.finish()
             mediaEngine.storyViewerDidDisappear()
             InteractionFrameMonitor.shared.stop(surface: "story_viewer")
         }
@@ -371,21 +436,18 @@ struct StoryStackViewer: View {
                 }
             )
         }
-        .confirmationDialog(
-            "Delete this story?",
-            isPresented: $isDeleteConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            Button("Delete story", role: .destructive) {
-                if let item = deleteConfirmationItem {
-                    beginDeleteStory(item)
-                }
+        .onChange(of: deletions.revision) { _, _ in
+            guard let stack = store.stack, !stack.items.isEmpty else { return }
+            let nextIndex = StoryStackRefreshPolicy.resolvedIndex(
+                activeItemID: timedStoryId, previousIndex: index, itemIDs: stack.items.map(\.id)
+            ) ?? 0
+            index = nextIndex
+            if let item = stack.items[safe: nextIndex], item.id != timedStoryId {
+                store.markActiveItem(item)
+                resetStoryTimer(for: item)
+                mediaEngine.prepare(stack: stack, around: nextIndex,
+                                    activeIdentity: item.isPlayableVideo ? item.playbackIdentity : nil)
             }
-            Button("Cancel", role: .cancel) {
-                deleteConfirmationItem = nil
-            }
-        } message: {
-            Text("This removes the story from your profile and followers' feeds.")
         }
     }
 
@@ -404,15 +466,11 @@ struct StoryStackViewer: View {
 
         return ZStack {
             ForEach(bufferedMedia) { buffered in
-                ZStack {
-                    media(buffered.item, isActive: buffered.isActive)
-                        .allowsHitTesting(false)
-
-                    storyCanvasOverlay(buffered.item)
-                        .zIndex(1)
-                }
+                media(buffered.item, isActive: buffered.isActive,
+                    imagePurpose: buffered.isActive ? .visible :
+                        (buffered.item.id == stack.items[safe: activeIndex + 1]?.id ? .next : .speculative))
                     .opacity(buffered.isActive ? 1 : 0)
-                    .allowsHitTesting(buffered.isActive)
+                    .allowsHitTesting(false)
                     .accessibilityHidden(!buffered.isActive)
                     .zIndex(buffered.isActive ? 1 : 0)
             }
@@ -423,12 +481,12 @@ struct StoryStackViewer: View {
     }
 
     @ViewBuilder
-    private func media(_ item: StoryStackItem, isActive: Bool) -> some View {
+    private func media(_ item: StoryStackItem, isActive: Bool, imagePurpose: MediaImageRequestPurpose) -> some View {
         ZStack {
             Color.black
 
             if item.isProcessingVideo {
-                processingVideoPlaceholder(item)
+                processingVideoPlaceholder(item, imagePurpose: imagePurpose)
                     .onAppear {
                         if isActive {
                             completeStoryTransitionIfNeeded(for: item)
@@ -463,6 +521,7 @@ struct StoryStackViewer: View {
                 AutoPlayVideoPlayer(
                     source: item.playbackSource,
                     thumbnailUrl: item.playbackThumbnailUrl,
+                    posterRequestPurpose: imagePurpose,
                     expectedDuration: displayDuration(for: item),
                     preloadSources: adjacentVideoSources(for: item),
                     playerPool: mediaEngine.storyVideoPlaybackPool,
@@ -514,52 +573,53 @@ struct StoryStackViewer: View {
                 ProgressiveCachedImage(
                     placeholderURL: item.playbackPlaceholderUrl,
                     thumbnailURL: item.playbackThumbnailUrl,
-                    fullURL: item.playbackMediaUrl
+                    mediumURL: item.playbackMediumUrl,
+                    fullURL: item.playbackMediaUrl,
+                    maxPixelDimension: min(viewportHeight * displayScale, 1920),
+                    requestPurpose: imagePurpose
                 ) { image, _, _ in
                     StoryCanvasImage(image: image, contentMode: .fill)
                 } placeholder: {
                     StoryCanvasBackground()
-                } onReady: { _ in
-                    if isActive {
-                        completeStoryTransitionIfNeeded(for: item)
-                    }
+                } onReady: { stage in
+                    if isActive { recordImageReadiness(for: item, stage: stage, source: "loader_callback") }
                 }
                 .id(item.id)
-                .onChange(of: isActive) { _, nextIsActive in
-                    guard nextIsActive,
-                          MediaImageCache.shared.cachedImage(for: item.playbackMediaUrl) != nil else {
-                        return
-                    }
-
-                    completeStoryTransitionIfNeeded(for: item)
+                .onAppear {
+                    if isActive { activateImageReadiness(for: item) }
                 }
+                .onChange(of: isActive) { _, nextIsActive in
+                    if nextIsActive { activateImageReadiness(for: item) }
+                    else { imageReadiness.finish(storyID: item.id) }
+                }
+                .onDisappear { imageReadiness.finish(storyID: item.id) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func processingVideoPlaceholder(_ item: StoryStackItem) -> some View {
+    private func processingVideoPlaceholder(_ item: StoryStackItem, imagePurpose: MediaImageRequestPurpose) -> some View {
         ZStack {
-            storyImagePlaceholder(item)
+            storyImagePlaceholder(item, imagePurpose: imagePurpose)
                 .opacity(0.82)
 
             VStack(spacing: 12) {
                 if item.hasVideoProcessingFailed {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 30, weight: .bold))
+                        .font(.system(size: 30, weight: .regular))
                 } else {
                     ProgressView()
                         .tint(.white)
                         .controlSize(.large)
                 }
                 Text(item.hasVideoProcessingFailed ? "Video couldn’t be processed" : "Preparing your video")
-                    .font(.system(size: 18, weight: .bold))
+                    .font(UBEYETypography.title)
                 Text(
                     item.hasVideoProcessingFailed
                         ? "Your original upload is safe. Please try uploading the video again."
                         : "We’re optimizing it for smooth, high-quality playback."
                 )
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(UBEYETypography.secondary)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.white.opacity(0.76))
                     .padding(.horizontal, 32)
@@ -571,11 +631,11 @@ struct StoryStackViewer: View {
     }
 
     @ViewBuilder
-    private func storyImagePlaceholder(_ item: StoryStackItem) -> some View {
+    private func storyImagePlaceholder(_ item: StoryStackItem, imagePurpose: MediaImageRequestPurpose) -> some View {
         if item.assetKind == .image {
             StoryCanvasBackground()
         } else if let thumbnailUrl = item.playbackThumbnailUrl {
-            CachedAsyncImage(url: thumbnailUrl) { image in
+            CachedAsyncImage(url: thumbnailUrl, requestPurpose: imagePurpose) { image in
                 StoryCanvasImage(image: image, contentMode: item.playbackVideoContentMode)
             } placeholder: {
                 Color.black
@@ -685,7 +745,7 @@ struct StoryStackViewer: View {
             }
         } else if !item.title.isEmpty {
             Text(item.title)
-                .font(.headline)
+                .font(UBEYETypography.rowTitle)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -880,7 +940,7 @@ struct StoryStackViewer: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(stack.creator)
-                        .font(.headline.weight(.medium))
+                        .font(UBEYETypography.rowTitle)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
 
@@ -890,7 +950,7 @@ struct StoryStackViewer: View {
                 }
 
                 Text(item.postedAt)
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
             }
@@ -903,10 +963,9 @@ struct StoryStackViewer: View {
                 isMuted: isStoryPlaybackMuted,
                 canDeleteStory: !PendingStoryUploadStore.isPendingStoryId(item.id),
                 actionSize: storyActionSize,
-                isPerformingAction: store.isPerformingAction || pendingDeletion != nil,
+                isPerformingAction: store.isPerformingAction,
                 deleteStory: {
-                    deleteConfirmationItem = item
-                    isDeleteConfirmationPresented = true
+                    beginDeleteStory(item)
                 },
                 reportStory: {
                     presentReportScreen(for: item)
@@ -937,136 +996,26 @@ struct StoryStackViewer: View {
     }
 
     private func beginDeleteStory(_ item: StoryStackItem) {
-        guard pendingDeletion == nil,
-              let originalStack = store.stack,
-              let originalIndex = originalStack.items.firstIndex(where: { $0.id == item.id }) else {
-            return
-        }
-
-        let replacementItemID = StoryDeletionPolicy.replacementItemID(
-            deleting: item.id,
-            from: originalStack.items.map(\.id)
+        guard let originalStack = store.stack else { return }
+        let replacementID = StoryDeletionPolicy.replacementItemID(
+            deleting: item.id, from: originalStack.items.map(\.id)
         )
-        let pending = PendingStoryDeletion(
-            item: item,
-            originalStack: originalStack,
-            originalIndex: originalIndex
-        )
-        pendingDeletion = pending
-        deleteConfirmationItem = nil
+        guard deletions.begin(item.id) else { return }
         ownerSheet = nil
-        store.removeItemForUndo(item.id)
-        UBEYEFeedback.warning()
-        MediaPerformance.mark("undo_action kind=story_delete phase=offered")
-
-        if let replacementItemID,
-           let stack = store.stack,
-           let nextIndex = stack.items.firstIndex(where: { $0.id == replacementItemID }),
-           let nextItem = stack.items[safe: nextIndex] {
+        UBEYEFeedback.selection()
+        if let replacementID, let stack = store.stack,
+           let nextIndex = stack.items.firstIndex(where: { $0.id == replacementID }) {
             index = nextIndex
+            let nextItem = stack.items[nextIndex]
             store.markActiveItem(nextItem)
             resetStoryTimer(for: nextItem)
-            mediaEngine.prepare(
-                stack: stack,
-                around: nextIndex,
-                activeIdentity: nextItem.isPlayableVideo ? nextItem.playbackIdentity : nil
-            )
+            mediaEngine.prepare(stack: stack, around: nextIndex,
+                                activeIdentity: nextItem.isPlayableVideo ? nextItem.playbackIdentity : nil)
         } else {
-            isClearingCompletedStory = true
             storyTimerState.stop()
+            isClearingCompletedStory = true
+            dismiss()
         }
-
-        deletionCommitTask?.cancel()
-        deletionCommitTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(4.5))
-            guard !Task.isCancelled else { return }
-            await commitPendingDeletion(id: pending.id)
-        }
-    }
-
-    private func undoStoryDeletion() {
-        guard let pendingDeletion else { return }
-        deletionCommitTask?.cancel()
-        deletionCommitTask = nil
-        store.restoreStackForUndo(pendingDeletion.originalStack)
-        index = min(
-            pendingDeletion.originalIndex,
-            max(pendingDeletion.originalStack.items.count - 1, 0)
-        )
-        isClearingCompletedStory = false
-        if let restoredItem = pendingDeletion.originalStack.items[safe: index] {
-            store.markActiveItem(restoredItem)
-            resetStoryTimer(for: restoredItem)
-            mediaEngine.prepare(
-                stack: pendingDeletion.originalStack,
-                around: index,
-                activeIdentity: restoredItem.isPlayableVideo ? restoredItem.playbackIdentity : nil
-            )
-        }
-        withAnimation(UBEYEMotion.reveal(reduceMotion: reduceMotion, mode: resourceMonitor.mode)) {
-            self.pendingDeletion = nil
-        }
-        UBEYEFeedback.success()
-        MediaPerformance.mark("undo_action kind=story_delete phase=undone")
-    }
-
-    private func commitPendingDeletion(id: UUID) async {
-        guard let pendingDeletion, pendingDeletion.id == id else { return }
-        let didDelete = await store.commitDelete(item: pendingDeletion.item, api: api)
-        guard self.pendingDeletion?.id == id else { return }
-
-        if didDelete {
-            MediaPerformance.mark("undo_action kind=story_delete phase=committed")
-            withAnimation(.easeOut(duration: 0.14)) {
-                self.pendingDeletion = nil
-            }
-            if store.stack?.items.isEmpty != false {
-                dismiss()
-            }
-        } else {
-            store.restoreStackForUndo(pendingDeletion.originalStack)
-            index = min(
-                pendingDeletion.originalIndex,
-                max(pendingDeletion.originalStack.items.count - 1, 0)
-            )
-            isClearingCompletedStory = false
-            self.pendingDeletion = nil
-            if let restoredItem = pendingDeletion.originalStack.items[safe: index] {
-                store.markActiveItem(restoredItem)
-                resetStoryTimer(for: restoredItem)
-                mediaEngine.prepare(
-                    stack: pendingDeletion.originalStack,
-                    around: index,
-                    activeIdentity: restoredItem.isPlayableVideo ? restoredItem.playbackIdentity : nil
-                )
-            }
-            UBEYEFeedback.error()
-        }
-    }
-
-    private var storyDeletionUndoToast: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "trash")
-                .font(.body.weight(.bold))
-            Text("Story removed")
-                .font(.body.weight(.semibold))
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Button("Undo") {
-                undoStoryDeletion()
-            }
-            .font(.body.weight(.bold))
-            .foregroundStyle(Color.ubeyeYellow)
-            .frame(minWidth: 44, minHeight: 44)
-        }
-        .foregroundStyle(.white)
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .frame(minHeight: 52)
-        .background(.black.opacity(reduceTransparency ? 0.96 : 0.82), in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
-        .accessibilityElement(children: .contain)
     }
 
     private func discoverFollowButton() -> some View {
@@ -1075,14 +1024,16 @@ struct StoryStackViewer: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "plus")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 10, weight: .medium))
                 Text("Follow")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(UBEYETypography.smallButton)
             }
             .foregroundStyle(Color.ubeyeInk)
             .padding(.horizontal, 10)
             .frame(height: 28)
             .background(.white, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(store.isPerformingAction)
@@ -1271,13 +1222,13 @@ struct StoryStackViewer: View {
     private func replyConfirmationToast(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark")
-                .font(.system(size: 12, weight: .black))
+                .font(.system(size: 12, weight: .medium))
                 .frame(width: 22, height: 22)
                 .foregroundStyle(Color.ubeyeInk)
                 .background(.white, in: Circle())
 
             Text(message)
-                .font(.system(size: 14, weight: .bold))
+                .font(UBEYETypography.secondary)
                 .lineLimit(1)
         }
         .foregroundStyle(.white)
@@ -1314,7 +1265,8 @@ struct StoryStackViewer: View {
                 .accessibilityLabel("Show \(stats.replies) story replies")
                 stat("Earned", stats.earningsCents / 100)
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
@@ -1322,12 +1274,12 @@ struct StoryStackViewer: View {
     private func stat(_ label: String, _ value: Int) -> some View {
         VStack(spacing: 2) {
             Text("\(value)")
-                .font(.headline)
+                .font(UBEYETypography.body)
             Text(label)
-                .font(.caption2)
+                .font(UBEYETypography.caption)
                 .foregroundStyle(.white.opacity(0.62))
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, minHeight: 44)
     }
 
     private func showViewers(for item: StoryStackItem) {
@@ -1460,9 +1412,7 @@ struct StoryStackViewer: View {
             gestureState.didPlayDismissHaptic = false
             interactionLatencyTracker.cancelTouch()
         }
-        guard ownerSheet == nil, !gestureState.isDismissTransitionActive,
-              let stack = store.stack,
-              let item = stack.items[safe: index] else {
+        guard ownerSheet == nil, !gestureState.isDismissTransitionActive else {
             return
         }
 
@@ -1480,7 +1430,9 @@ struct StoryStackViewer: View {
         case .swipeUp:
             gestureState.verticalDragOffset = 0
             MediaPerformance.mark("gesture_outcome surface=story axis=vertical direction=up outcome=reply_or_dismiss")
-            handleStorySwipeUp(stack: stack, item: item)
+            if let stack = store.stack, let item = stack.items[safe: index] {
+                handleStorySwipeUp(stack: stack, item: item)
+            }
         case .dismiss:
             // Flicks can dismiss before reaching the distance threshold. Give those
             // the same single haptic, without repeating feedback already felt while dragging.
@@ -1489,7 +1441,7 @@ struct StoryStackViewer: View {
                 UBEYEFeedback.snap()
             }
             MediaPerformance.mark("gesture_outcome surface=story axis=vertical direction=down outcome=dismissed")
-            dismissStoryFromSwipe(item: item, velocity: value.velocity.height)
+            dismissStoryFromSwipe(item: store.stack?.items[safe: index], velocity: value.velocity.height)
         case .cancel:
             MediaPerformance.mark("gesture_outcome surface=story axis=vertical direction=down outcome=cancelled")
             withAnimation(UBEYEMotion.interactive(reduceMotion: reduceMotion, mode: resourceMonitor.mode)) {
@@ -1509,15 +1461,21 @@ struct StoryStackViewer: View {
         }
     }
 
-    private func dismissStoryFromSwipe(item: StoryStackItem, velocity: CGFloat? = nil) {
+    private func retryStoryLoad() {
+        storyLoadAttempt += 1
+    }
+
+    private func dismissStoryFromSwipe(item: StoryStackItem?, velocity: CGFloat? = nil) {
         guard !gestureState.isDismissTransitionActive else { return }
         gestureState.isDismissTransitionActive = true
         pendingFinishedItemId = nil
         completionDismissTask?.cancel()
         storyTimerState.stop()
         mediaPreparationTask?.cancel()
-        Task { await store.recordImpression(item: item, completed: false, api: api) }
-        guard let velocity else {
+        if let item {
+            Task { await store.recordImpression(item: item, completed: false, api: api) }
+        }
+        guard item != nil, let velocity else {
             dismiss()
             return
         }
@@ -1597,6 +1555,10 @@ struct StoryStackViewer: View {
             destinationKind: next.assetKind,
             startedAt: interactionStartedAt ?? Date()
         )
+        imageReadiness.finish()
+        if next.assetKind == .image {
+            imageReadiness.begin(storyID: next.id, startedAt: pendingTransitionMeasurement?.startedAt ?? Date())
+        }
         Task { await store.recordImpression(item: item, completed: delta > 0, api: api) }
         ownerSheet = nil
         mediaEngine.recordViewerNavigation(delta: delta)
@@ -1634,9 +1596,47 @@ struct StoryStackViewer: View {
         }
     }
 
-    private func completeStoryTransitionIfNeeded(for item: StoryStackItem) {
-        if route.source != .ownStory, !item.isProcessingVideo, store.stack?.items[safe: index]?.id == item.id {
-            StoryDeliveryMeasurements.shared.observe(storyID: item.id, phase: "first_frame", openedAt: pendingTransitionMeasurement?.startedAt ?? route.openedAt)
+    private func beginImageReadinessIfNeeded(for item: StoryStackItem) {
+        imageReadiness.begin(
+            storyID: item.id,
+            startedAt: pendingTransitionMeasurement?.startedAt ?? (imageReadiness.hasStarted ? Date() : route.openedAt)
+        )
+    }
+
+    private func activateImageReadiness(for item: StoryStackItem) {
+        guard store.stack?.items[safe: index]?.id == item.id else { return }
+        beginImageReadinessIfNeeded(for: item)
+        // A buffered view may already be ready before becoming active; no loader
+        // stage change occurs on that visit. Attribute its cache hit to this visit.
+        let candidates: [(URL?, ProgressiveImageStage)] = [
+            (item.playbackMediaUrl, .full), (item.playbackMediumUrl, .medium),
+            (item.playbackThumbnailUrl, .thumbnail), (item.playbackPlaceholderUrl, .placeholder),
+        ]
+        for (url, stage) in candidates {
+            if MediaImageCache.shared.cachedImage(for: url, maxPixelDimension: ProgressiveImageDeliveryPolicy.pixelBudget(for: stage, full: min(viewportHeight * displayScale, 1920))) != nil {
+                recordImageReadiness(for: item, stage: stage, source: "cache_at_activation")
+                break
+            }
+        }
+    }
+
+    private func recordImageReadiness(for item: StoryStackItem, stage: ProgressiveImageStage, source: String) {
+        guard store.stack?.items[safe: index]?.id == item.id else { return }
+        beginImageReadinessIfNeeded(for: item)
+        imageReadiness.observe(storyID: item.id, stage: stage, source: source)
+        if stage > .placeholder { completeStoryTransitionIfNeeded(for: item, imageStage: stage) }
+    }
+
+    private func completeStoryTransitionIfNeeded(for item: StoryStackItem, imageStage: ProgressiveImageStage? = nil) {
+        // A processing card/poster is shell feedback, not media readiness. Keep
+        // the transition pending until playable media arrives or navigation moves on.
+        guard !item.isProcessingVideo else { return }
+        if route.source != .ownStory, store.stack?.items[safe: index]?.id == item.id {
+            StoryDeliveryMeasurements.shared.observe(
+                storyID: item.id, phase: "first_frame", openedAt: pendingTransitionMeasurement?.startedAt ?? route.openedAt,
+                endpoint: imageStage == nil ? "video_layer_ready" : "decoded_image_state",
+                rendition: imageStage.map { String(describing: $0) }
+            )
         }
         guard let measurement = pendingTransitionMeasurement,
               measurement.destinationItemId == item.id else {
@@ -1729,6 +1729,7 @@ struct StoryStackViewer: View {
         }
         didFinishCurrentItem = false
         pendingFinishedItemId = nil
+        pendingPreviewCompletion = nil
     }
 
     private func updateVideoStoryProgress(_ progress: Double, item: StoryStackItem) {
@@ -1766,6 +1767,17 @@ struct StoryStackViewer: View {
         trigger: StoryCompletionTrigger = .automaticPlayback
     ) {
         guard let stack = store.stack, !didFinishCurrentItem else {
+            return
+        }
+
+        // The opening descriptor does not tell us whether more stories follow.
+        // Hold the final frame until hydration resolves the real stack boundary.
+        guard !store.isPreviewStack else {
+            pendingFinishedItemId = item.id
+            pendingPreviewCompletion = trigger
+            if !store.isLoading, trigger == .explicitNavigation {
+                Task { await store.load(storyId: route.id, api: api, mediaEngine: mediaEngine) }
+            }
             return
         }
 

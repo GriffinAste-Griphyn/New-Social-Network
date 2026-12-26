@@ -5,6 +5,28 @@ import UIKit
 @testable import UBEYE
 
 final class StoryUploadPerformanceTests: XCTestCase {
+    func testServiceOutageRetriesWithoutRetryingAuthenticationOrValidationFailures() {
+        XCTAssertTrue(StoryUploadRecoveryPolicy.isTransient(APIClientError.server("Video uploads are temporarily unavailable.", 503)))
+        for status in [400, 401, 403, 404, 410, 422] {
+            XCTAssertFalse(StoryUploadRecoveryPolicy.isTransient(APIClientError.server("Rejected", status)))
+        }
+        XCTAssertEqual(StoryUploadRecoveryPolicy.delay(attempt: 100), 120)
+    }
+
+    func testCompletionInProgressRetriesButValidationConflictsDoNot() {
+        let completing = APIClientError.server("This upload is already being completed. Retry shortly.", 409)
+        XCTAssertTrue(StoryUploadRecoveryPolicy.isTransient(completing))
+        XCTAssertTrue(StoryUploadRecoveryPolicy.shouldResumeCompletion(completing))
+        for error in [
+            APIClientError.server("The upload retry does not match the originally prepared file.", 409),
+            APIClientError.server("The upload session belongs to a different owner or client upload.", 403),
+            APIClientError.server("A validation failure", 400)
+        ] {
+            XCTAssertFalse(StoryUploadRecoveryPolicy.isTransient(error))
+            XCTAssertFalse(StoryUploadRecoveryPolicy.shouldResumeCompletion(error))
+        }
+    }
+
     func testTinyFinalTailUsesOnePatchWithinTheExistingCaps() {
         let initial: Int64 = 5 * 1024 * 1024
         let latestUpload: Int64 = 5_328_071
@@ -175,6 +197,9 @@ final class StoryUploadPerformanceTests: XCTestCase {
     }
 
     func testAdaptiveQualityAuditFromLocalFixtures() async throws {
+        guard ProcessInfo.processInfo.environment["UBEYE_RUN_LOCAL_MEDIA_AUDIT"] == "1" else {
+            throw XCTSkip("Set UBEYE_RUN_LOCAL_MEDIA_AUDIT=1 to run the supplied adaptive encoding corpus audit")
+        }
         let directory = MediaRegressionFixtures.directory
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil),
               files.contains(where: { $0.lastPathComponent.hasPrefix("audit-") }) else {

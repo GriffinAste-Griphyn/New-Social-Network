@@ -10,19 +10,89 @@ import UIKit
 
 final class MediaControlConfig {
     var startupExperiment: String {
-        read { $0?.startupExperiment ?? "quality-first" }
+        read { $0?.startupExperiment ?? ($0?.startupMode == "focused" ? "quality-first" : "adaptive-fallback") }
     }
 
     var usesAdaptiveStartup: Bool {
-        read { $0?.startupMode == "adaptive" }
+        read { $0?.startupMode != "focused" }
     }
 
     static let shared = MediaControlConfig()
 
     private let lock = NSLock()
+    struct Scope: Equatable {
+        let key: String
+
+        init(origin: String, account: String, build: String, deviceID: String) {
+            // Never persist account identifiers, bearer tokens, or server URLs.
+            let components = [origin, account, build, deviceID]
+            let data = (try? JSONEncoder().encode(components)) ?? Data()
+            key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    private struct SavedConfig: Codable {
+        let schema: Int
+        let scope: String
+        let receivedAt: Date
+        let media: MobileMediaConfigResponse.Media
+    }
+
+    static let maximumAge: TimeInterval = 30 * 60
+    private static let persistenceKey = "ubeye.ios.media-config.v1"
+    private static let maximumSavedBytes = 32 * 1024
+    private let defaults: UserDefaults
+    private let now: () -> Date
+    private var activeScope: Scope?
+    private var expiresAt: Date?
     private var mediaConfig: MobileMediaConfigResponse.Media?
 
-    private init() {}
+    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
+        self.defaults = defaults
+        self.now = now
+    }
+
+    /// Runs synchronously at account/origin activation, before a cached feed can
+    /// seed players. Keep only one small record, and never renew it from a feed
+    /// disk snapshot whose build or collection time is unknown.
+    func activate(scope: Scope?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeScope != scope else { return }
+        activeScope = scope
+        mediaConfig = nil
+        expiresAt = nil
+        guard let scope,
+              let data = defaults.data(forKey: Self.persistenceKey),
+              data.count <= Self.maximumSavedBytes,
+              let saved = try? JSONDecoder().decode(SavedConfig.self, from: data),
+              saved.schema == 1, saved.scope == scope.key else { return }
+        let age = now().timeIntervalSince(saved.receivedAt)
+        guard age >= 0, age < Self.maximumAge else {
+            defaults.removeObject(forKey: Self.persistenceKey)
+            return
+        }
+        mediaConfig = saved.media
+        expiresAt = saved.receivedAt.addingTimeInterval(Self.maximumAge)
+    }
+
+    @discardableResult
+    func apply(_ config: MobileMediaConfigResponse.Media, for scope: Scope) -> Bool {
+        lock.lock()
+        guard activeScope == scope else { lock.unlock(); return false }
+        let receivedAt = now()
+        mediaConfig = config
+        expiresAt = receivedAt.addingTimeInterval(Self.maximumAge)
+        let saved = SavedConfig(schema: 1, scope: scope.key, receivedAt: receivedAt, media: config)
+        if let data = try? JSONEncoder().encode(saved), data.count <= Self.maximumSavedBytes {
+            defaults.set(data, forKey: Self.persistenceKey)
+        } else {
+            defaults.removeObject(forKey: Self.persistenceKey)
+        }
+        lock.unlock()
+        MediaPerformance.mark("media_qoe_config version=\(config.version) profile=\(config.rolloutProfile ?? "baseline") cacheBytes=\(config.mediaFileCacheMaxBytes)")
+        return true
+    }
 
     var imageDerivativeUploadEnabled: Bool {
         read { $0?.imageDerivativeUploadEnabled ?? true }
@@ -87,6 +157,7 @@ final class MediaControlConfig {
     func apply(_ config: MobileMediaConfigResponse.Media) {
         lock.lock()
         mediaConfig = config
+        expiresAt = now().addingTimeInterval(Self.maximumAge)
         lock.unlock()
 
         MediaPerformance.mark("media_qoe_config version=\(config.version) profile=\(config.rolloutProfile ?? "baseline") cacheBytes=\(config.mediaFileCacheMaxBytes)")
@@ -189,6 +260,10 @@ final class MediaControlConfig {
 
     private func read<T>(_ block: (MobileMediaConfigResponse.Media?) -> T) -> T {
         lock.lock()
+        if let expiresAt, expiresAt <= now() {
+            mediaConfig = nil
+            self.expiresAt = nil
+        }
         let config = mediaConfig
         lock.unlock()
         return block(config)

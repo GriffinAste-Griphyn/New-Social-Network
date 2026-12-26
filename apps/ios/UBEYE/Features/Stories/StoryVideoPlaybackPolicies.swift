@@ -13,7 +13,9 @@ enum StoryVideoVisitPolicy {
 }
 
 enum VideoStartupPolicy {
-    static let freshForwardBufferDuration: TimeInterval = 8
+    // Startup only needs a short reserve. The visible player grows its buffer
+    // after the first decoded frame, without changing rendition quality.
+    static let freshForwardBufferDuration: TimeInterval = 2
 
     static func firstFrameTimeout(isLimitedNetwork: Bool) -> TimeInterval {
         isLimitedNetwork ? 12 : 8

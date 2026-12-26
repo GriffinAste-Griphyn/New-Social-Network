@@ -18,7 +18,7 @@ struct StoryReplyComposer: View {
                 prompt: Text("Reply").foregroundStyle(.white.opacity(0.86))
             )
                 .textFieldStyle(.plain)
-                .font(.body.weight(.semibold))
+                .font(UBEYETypography.body)
                 .padding(.horizontal, 14)
                 .frame(height: 46)
                 .background(.black.opacity(fieldBackgroundOpacity), in: Capsule())
@@ -39,7 +39,7 @@ struct StoryReplyComposer: View {
                 onSubmit()
             } label: {
                 Image(systemName: isSending ? "hourglass" : "paperplane.fill")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 46, height: 46)
                     .background(Color.ubeyeRed, in: Circle())

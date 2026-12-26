@@ -19,26 +19,6 @@ enum StoryVideoFramingPolicy {
     }
 }
 
-enum StoryMediaContract {
-    static let defaultImageContentMode: StoryImageContentMode = .fit
-    static let aspectRatio: CGFloat = 9 / 16
-    static let playbackPixelSize = CGSize(width: 1_080, height: 1_920)
-    static let thumbnailPixelSize = CGSize(width: 360, height: 640)
-    static let maximumImageUploadBytes = 25 * 1024 * 1024
-    static let maximumImageDisplayDerivativeBytes = 1_500_000
-    static let maximumImageThumbnailDerivativeBytes = 150_000
-    static let displayAVIFQualityCandidates: [CGFloat] = [
-        0.75, 0.70, 0.65, 0.60,
-    ]
-    static let displayWebPQualityCandidates: [Double] = [
-        0.90, 0.85, 0.80, 0.75, 0.70,
-    ]
-    static let thumbnailWebPQualityCandidates: [Double] = [
-        0.80, 0.75, 0.70, 0.65, 0.60,
-    ]
-    static let maximumVideoUploadBytes: Int64 = 512 * 1024 * 1024
-    static let maximumVideoDurationSeconds = 120
-}
 
 struct StoryCanvasLayout: Equatable {
     static let aspectRatio = StoryMediaContract.aspectRatio
@@ -86,19 +66,38 @@ struct StoryCanvasLayout: Equatable {
     }
 }
 
+struct StoryComposerCanvasLayout {
+    let frame: CGRect
+
+    init(containerSize: CGSize) {
+        let width = max(containerSize.width, 0)
+        let height = max(containerSize.height, 0)
+        // Match the camera's edge-to-edge preview while retaining the canonical
+        // canvas coordinates used to position and publish story overlays.
+        let canvasWidth = max(width, height * StoryMediaContract.aspectRatio)
+        let canvasHeight = canvasWidth / StoryMediaContract.aspectRatio
+        frame = CGRect(
+            x: (width - canvasWidth) / 2,
+            y: (height - canvasHeight) / 2,
+            width: canvasWidth,
+            height: canvasHeight
+        )
+    }
+}
+
 private struct StoryCanvasFrameModifier: ViewModifier {
-    let layout: StoryCanvasLayout
+    let frame: CGRect
     let cornerRadius: CGFloat
 
     func body(content: Content) -> some View {
         content
             .frame(
-                width: layout.frame.width,
-                height: layout.frame.height
+                width: frame.width,
+                height: frame.height
             )
             .position(
-                x: layout.frame.midX,
-                y: layout.frame.midY
+                x: frame.midX,
+                y: frame.midY
             )
             .clipShape(
                 RoundedRectangle(
@@ -116,10 +115,21 @@ extension View {
     ) -> some View {
         modifier(
             StoryCanvasFrameModifier(
-                layout: layout,
+                frame: layout.frame,
                 cornerRadius: cornerRadius
             )
         )
+    }
+
+    func storyComposerCanvasFrame(in containerSize: CGSize) -> some View {
+        modifier(
+            StoryCanvasFrameModifier(
+                frame: StoryComposerCanvasLayout(containerSize: containerSize).frame,
+                cornerRadius: 0
+            )
+        )
+        .frame(width: max(containerSize.width, 0), height: max(containerSize.height, 0))
+        .clipped()
     }
 }
 

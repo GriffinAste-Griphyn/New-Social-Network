@@ -29,14 +29,18 @@ struct ProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var store = ProfileStore()
     @State private var avatarPickerItem: PhotosPickerItem?
+    @State private var isShowingAvatarPicker = false
     @State private var isUploadingAvatar = false
     @State private var isShowingDeleteConfirmation = false
+    @State private var activeCover: ProfileCover?
     @State private var activeSheet: ProfileSheet?
+    @State private var showingStats = false
+    @State private var showingEarnings = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 28) {
                     profileSheetHeader
                     profileHeader
 
@@ -44,21 +48,17 @@ struct ProfileView: View {
                         InlineNotice(message: error, isError: true)
                     }
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        ExpoMetricCard(title: "Followers", value: profileCount(store.stats?.stats.followerCount))
-                        ExpoMetricCard(title: "Following", value: profileCount(store.stats?.stats.followingCount))
-                        ExpoMetricCard(title: "Available", value: ubeyeCurrency((store.stripe?.earnings ?? store.stats?.stats.earnings)?.availableCents))
-                        ExpoMetricCard(title: "Paid", value: ubeyeCurrency((store.stripe?.earnings ?? store.stats?.stats.earnings)?.paidCents))
-                    }
-
                     accountActions
                 }
-                .padding(16)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
                 .padding(.bottom, 24)
             }
             .scrollIndicators(.hidden)
             .toolbar(.hidden, for: .navigationBar)
-            .ubeyeScreen()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.ubeyePanel.ignoresSafeArea())
+            .foregroundStyle(Color.ubeyeInk)
             .task {
                 await api.refreshMediaConfigIfNeeded(force: true)
                 await auth.refreshAccount(api: api)
@@ -72,43 +72,57 @@ struct ProfileView: View {
             .onChange(of: avatarPickerItem) { _, item in
                 Task { await uploadAvatar(item) }
             }
-            .alert(
-                "Delete this account?",
-                isPresented: $isShowingDeleteConfirmation,
-            ) {
-                Button("Cancel", role: .cancel) {}
-                Button("Delete account", role: .destructive) {
-                    Task { await deleteAccount() }
-                }
-            } message: {
-                Text("This deletes your account and personal profile data from UBEYE. Some records may be retained where required for security, legal, fraud prevention, payment, tax, or accounting reasons.")
+        }
+        .photosPicker(isPresented: $isShowingAvatarPicker, selection: $avatarPickerItem, matching: .images)
+        .alert(
+            "Delete this account?",
+            isPresented: $isShowingDeleteConfirmation,
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete account", role: .destructive) {
+                Task { await deleteAccount() }
             }
-            .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .adjustAvatar:
-                    AvatarRepositionSheet(
-                        currentAvatarUrl: auth.account?.avatarUrl,
-                        displayName: auth.account?.displayName ?? DesignFixtures.accountName,
-                        onSaved: applyAvatarResponse
-                    )
-                    .environmentObject(api)
+        } message: {
+            Text("This deletes your account and personal profile data from UBEYE. Some records may be retained where required for security, legal, fraud prevention, payment, tax, or accounting reasons.")
+        }
+        .fullScreenCover(item: $activeCover) { destination in
+            switch destination {
+            case .myHandle:
+                HandleWorkspace()
+            case .publicProfile:
+                if let account = auth.account {
+                    DiscoverCreatorProfileView(owner: account, hasActiveStory: hasActiveStory)
                 }
+            }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .adjustAvatar:
+                AvatarRepositionSheet(
+                    currentAvatarUrl: auth.account?.avatarUrl,
+                    displayName: auth.account?.displayName ?? DesignFixtures.accountName,
+                    onSaved: applyAvatarResponse
+                )
+                .environmentObject(api)
             }
         }
     }
 
     private var profileSheetHeader: some View {
         HStack {
+            Text("Account")
+                .font(UBEYETypography.title)
+                .accessibilityAddTraits(.isHeader)
+
             Spacer()
 
             Button {
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .bold))
-                    .frame(width: 38, height: 38)
+                    .font(.system(size: 19, weight: .regular))
+                    .frame(width: 44, height: 44)
                     .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close account")
@@ -124,63 +138,49 @@ struct ProfileView: View {
         let photoAdjustmentsAvailable = photoChangesAvailable && !existingPhotoUnavailable &&
             account?.avatarUrl != nil
 
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 14) {
-                Button {
-                    activeSheet = .adjustAvatar
-                } label: {
-                    ZStack(alignment: .bottomTrailing) {
-                        RemoteAvatar(url: account?.avatarUrl, size: 72, name: account?.displayName ?? "")
-
-                        if photoAdjustmentsAvailable || isUploadingAvatar {
-                            Image(systemName: isUploadingAvatar ? "hourglass" : "crop")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 28, height: 28)
-                                .background(Color.ubeyeNavy, in: Circle())
-                                .overlay(Circle().stroke(.white, lineWidth: 2))
-                        }
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                Menu {
+                    Button("Choose photo", systemImage: "photo") {
+                        isShowingAvatarPicker = true
                     }
+                    Button("Adjust photo", systemImage: "crop") {
+                        activeSheet = .adjustAvatar
+                    }
+                    .disabled(!photoAdjustmentsAvailable)
+                } label: {
+                    RemoteAvatar(url: account?.avatarUrl, size: 64, name: account?.displayName ?? DesignFixtures.accountName)
+                        .overlay(alignment: .bottomTrailing) {
+                            if photoChangesAvailable {
+                                Group {
+                                    if isUploadingAvatar {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "camera.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color.ubeyeInk)
+                                    }
+                                }
+                                .frame(width: 26, height: 26)
+                                .background(Color.ubeyeSubtle, in: Circle())
+                                .overlay(Circle().stroke(Color.ubeyePanel, lineWidth: 2))
+                            }
+                        }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Adjust profile photo")
-                .disabled(isUploadingAvatar || !photoAdjustmentsAvailable)
+                .accessibilityLabel(isUploadingAvatar ? "Updating photo…" : "Edit photo")
+                .disabled(isUploadingAvatar || !photoChangesAvailable)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(account?.displayName ?? DesignFixtures.accountName)
-                        .font(.system(size: 25, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                        .font(UBEYETypography.title)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("@\(account?.handle ?? DesignFixtures.accountHandle)")
-                        .font(.subheadline.weight(.medium))
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            PhotosPicker(selection: $avatarPickerItem, matching: .images) {
-                Label("Edit photo", systemImage: "camera")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Capsule())
-            }
-            .disabled(isUploadingAvatar || !photoChangesAvailable)
-
-            Button {
-                activeSheet = .adjustAvatar
-            } label: {
-                Label("Adjust photo", systemImage: "crop")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isUploadingAvatar || !photoAdjustmentsAvailable)
 
             if !photoChangesAvailable {
                 InlineNotice(
@@ -194,75 +194,119 @@ struct ProfileView: View {
                 )
             }
         }
-        .padding(16)
-        .ubeyeCard()
+        .padding(.bottom, 4)
     }
 
     private var accountActions: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Account")
-                .font(.system(size: 18, weight: .bold))
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 8)
-            Divider().padding(.horizontal, 16)
-
-            NavigationLink(destination: DailyView()) {
-                accountRow(icon: "play.rectangle.on.rectangle", title: "The Daily", subtitle: "Watch 5 sponsor videos for today's pool")
+        VStack(spacing: 0) {
+            Button { activeCover = .myHandle } label: {
+                AccountRow(icon: "sparkles", title: "My Handle")
             }
-            NavigationLink(destination: CreatorStatsDashboardView()) {
-                accountRow(icon: "chart.bar.xaxis", title: "Creator stats", subtitle: "Views, comments, and earnings")
+            Button { activeCover = .publicProfile } label: {
+                AccountRow(icon: "person.crop.circle", title: "Profile & videos")
             }
-            NavigationLink(destination: EarningsView()) {
-                accountRow(icon: "wallet.pass", title: "Earnings", subtitle: "Story ledger and balances")
-            }
-            NavigationLink(destination: PayoutsView()) {
-                accountRow(icon: "creditcard", title: "Payouts", subtitle: "Stripe setup and settlement")
-            }
-            NavigationLink(destination: MyStoryStatsView()) {
-                accountRow(icon: "photo.stack", title: "My Story Stats", subtitle: "Individual story performance")
-            }
+            .accessibilityHint("View your public profile and upload videos")
             NavigationLink(destination: FollowersView()) {
-                accountRow(icon: "person.2", title: "Followers", subtitle: "Followers and following")
+                AccountRow(icon: "person.2", title: "Followers", subtitle: followerSummary)
             }
-            NavigationLink(destination: BlockedAccountsView()) {
-                accountRow(icon: "person.crop.circle.badge.xmark", title: "Blocked accounts", subtitle: "Manage blocked users")
+
+            Button { showingStats.toggle() } label: {
+                AccountRow(icon: "chart.bar", title: "Stats", expanded: showingStats)
             }
-            Link(destination: supportURL) {
-                accountRow(icon: "envelope", title: "Contact support", subtitle: "griffin@ubeye.ai")
+            .accessibilityValue(showingStats ? "Expanded" : "Collapsed")
+            if showingStats {
+                VStack(spacing: 0) {
+                    NavigationLink(destination: CreatorStatsDashboardView()) {
+                        AccountRow(icon: "chart.bar.xaxis", title: "Creator stats")
+                    }
+                    NavigationLink(destination: MyStoryStatsView()) {
+                        AccountRow(icon: "photo.stack", title: "Story stats")
+                    }
+                }
+                .padding(.leading, 40)
             }
-            NavigationLink(destination: NotificationSettingsView()) {
-                accountRow(icon: "bell.badge", title: notificationTitle, subtitle: notificationSubtitle)
+
+            Button { showingEarnings.toggle() } label: {
+                AccountRow(icon: "wallet.pass", title: "Earnings", subtitle: availableBalanceSummary, expanded: showingEarnings)
             }
-            Link(destination: LegalDocuments.termsURL) {
-                accountRow(icon: "doc.text", title: "Terms", subtitle: "UBEYE Terms of Service")
+            .accessibilityValue(showingEarnings ? "Expanded" : "Collapsed")
+            if showingEarnings {
+                VStack(spacing: 0) {
+                    NavigationLink(destination: EarningsView()) {
+                        AccountRow(icon: "list.bullet.rectangle", title: "Balance & activity")
+                    }
+                    NavigationLink(destination: PayoutsView()) {
+                        AccountRow(icon: "creditcard", title: "Payouts", subtitle: paidBalanceSummary)
+                    }
+                }
+                .padding(.leading, 40)
             }
-            Link(destination: LegalDocuments.privacyPolicyURL) {
-                accountRow(icon: "hand.raised", title: "Privacy Policy", subtitle: "How UBEYE handles your information")
-            }
-            Link(destination: LegalDocuments.communityGuidelinesURL) {
-                accountRow(icon: "person.2.badge.gearshape", title: "Community Guidelines", subtitle: "Safety and participation rules")
-            }
-            Button {
-                auth.signOut(api: api)
-            } label: {
-                accountRow(icon: "rectangle.portrait.and.arrow.right", title: "Log out", subtitle: "Sign out on this device", tint: .ubeyeRed)
-            }
-            Button {
-                isShowingDeleteConfirmation = true
-            } label: {
-                accountRow(icon: "trash", title: "Delete account", subtitle: "Permanently remove this account", tint: .ubeyeRed)
+
+            NavigationLink(destination: accountSettings) {
+                AccountRow(icon: "gearshape", title: "Settings", showsDivider: false)
             }
         }
-        .ubeyeCard()
+        .buttonStyle(.plain)
+    }
+
+    private var privacyAndSafety: some View {
+        AccountDetailPage(title: "Privacy & safety", backLabel: "Back to settings") {
+            AccountSection(title: "Privacy") {
+                NavigationLink(destination: BlockedAccountsView()) {
+                    AccountRow(icon: "person.crop.circle.badge.xmark", title: "Blocked accounts")
+                }
+                Link(destination: LegalDocuments.privacyPolicyURL) {
+                    AccountRow(icon: "hand.raised", title: "Privacy Policy")
+                }
+                Link(destination: LegalDocuments.communityGuidelinesURL) {
+                    AccountRow(icon: "person.2.badge.gearshape", title: "Community Guidelines", showsDivider: false)
+                }
+            }
+        }
+    }
+
+    private var accountSettings: some View {
+        AccountDetailPage(title: "Settings") {
+            if let error = store.error {
+                InlineNotice(message: error, isError: true)
+            }
+
+            AccountSection(title: "Preferences") {
+                NavigationLink(destination: NotificationSettingsView()) {
+                    AccountRow(icon: "bell", title: "Notifications", subtitle: push.isRegistered ? nil : push.lastError)
+                }
+                .accessibilityHint(notificationSubtitle)
+                NavigationLink(destination: privacyAndSafety) {
+                    AccountRow(icon: "checkmark.shield", title: "Privacy & safety", showsDivider: false)
+                }
+            }
+
+            AccountSection(title: "Help & information") {
+                Link(destination: supportURL) {
+                    AccountRow(icon: "envelope", title: "Contact support", subtitle: "griffin@ubeye.ai")
+                }
+                Link(destination: LegalDocuments.termsURL) {
+                    AccountRow(icon: "doc.text", title: "Terms of Service", showsDivider: false)
+                }
+            }
+
+            AccountSection(title: "Account") {
+                Button {
+                    auth.signOut(api: api)
+                } label: {
+                    AccountRow(icon: "rectangle.portrait.and.arrow.right", title: "Sign out")
+                }
+                Button {
+                    isShowingDeleteConfirmation = true
+                } label: {
+                    AccountRow(icon: "trash", title: "Delete account", subtitle: "Permanently remove this account", tint: .ubeyeRed, showsDivider: false)
+                }
+            }
+        }
     }
 
     private var supportURL: URL {
         URL(string: "mailto:griffin@ubeye.ai?subject=UBEYE%20Support") ?? URL(string: "mailto:griffin@ubeye.ai")!
-    }
-
-    private var notificationTitle: String {
-        "Notifications"
     }
 
     private var notificationSubtitle: String {
@@ -273,36 +317,28 @@ struct ProfileView: View {
         return push.lastError ?? "Enable and choose alert types"
     }
 
-    private func accountRow(icon: String, title: String, subtitle: String, tint: Color = .ubeyeInk) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .bold))
-                .frame(width: 40, height: 40)
-                .foregroundStyle(tint)
-                .background(Color.ubeyeSubtle, in: Circle())
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(tint)
-                Text(subtitle)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.ubeyeMuted)
-            }
-
-            Spacer()
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(Color.ubeyeMuted.opacity(0.65))
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .contentShape(Rectangle())
+    private var hasActiveStory: Bool {
+        store.stats?.stats.stories.contains { story in
+            guard story.status == "live",
+                  let expiry = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(story.expiresAt)
+            else { return false }
+            return expiry > .now
+        } ?? false
     }
 
-    private func profileCount(_ value: Int?) -> String {
-        (value ?? 0).formatted(.number)
+    private var followerSummary: String? {
+        guard let stats = store.stats?.stats else { return nil }
+        return "\(stats.followerCount.formatted()) followers · \(stats.followingCount.formatted()) following"
+    }
+
+    private var availableBalanceSummary: String? {
+        guard let earnings = store.stripe?.earnings ?? store.stats?.stats.earnings else { return nil }
+        return "\(ubeyeCurrency(earnings.availableCents)) available"
+    }
+
+    private var paidBalanceSummary: String? {
+        guard let earnings = store.stripe?.earnings ?? store.stats?.stats.earnings else { return nil }
+        return "\(ubeyeCurrency(earnings.paidCents)) paid out"
     }
 
     private func uploadAvatar(_ item: PhotosPickerItem?) async {
@@ -344,6 +380,122 @@ struct ProfileView: View {
     }
 }
 
+private struct AccountSection<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(UBEYETypography.sectionTitle)
+                .foregroundStyle(Color.ubeyeMuted)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                content
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct AccountRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    var tint: Color = .ubeyeInk
+    var showsDivider = true
+    var expanded: Bool? = nil
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon)
+                .font(.system(size: 21, weight: .regular))
+                .frame(width: 24)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(UBEYETypography.rowTitle)
+                    .foregroundStyle(tint)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(UBEYETypography.caption)
+                        .foregroundStyle(Color.ubeyeMuted)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Image(systemName: expanded == nil ? "chevron.right" : expanded == true ? "chevron.up" : "chevron.down")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(Color.ubeyeMuted)
+                .accessibilityHidden(true)
+        }
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .contentShape(Rectangle())
+        .overlay(alignment: .bottom) {
+            if showsDivider {
+                Rectangle()
+                    .fill(Color.ubeyeDivider)
+                    .frame(height: 0.5)
+                    .padding(.leading, 40)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct AccountDetailPage<Content: View>: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    var backLabel = "Back to account"
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(spacing: 8) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 19, weight: .regular))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(backLabel)
+
+                    Text(title)
+                        .font(UBEYETypography.title)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                }
+
+                content
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+        }
+        .scrollIndicators(.hidden)
+        .toolbar(.hidden, for: .navigationBar)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.ubeyePanel.ignoresSafeArea())
+        .foregroundStyle(Color.ubeyeInk)
+    }
+}
+
+private enum ProfileCover: Identifiable {
+    case myHandle
+    case publicProfile
+
+    var id: Self { self }
+}
+
 private enum ProfileSheet: Identifiable {
     case adjustAvatar
 
@@ -364,23 +516,15 @@ private struct NotificationSettingsView: View {
     @State private var error: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                permissionCard
+        AccountDetailPage(title: "Notifications", backLabel: "Back to settings") {
+            permissionCard
 
-                if let error {
-                    InlineNotice(message: error, isError: true)
-                }
-
-                preferenceList
+            if let error {
+                InlineNotice(message: error, isError: true)
             }
-            .padding(16)
-            .padding(.bottom, 24)
+
+            preferenceList
         }
-        .scrollIndicators(.hidden)
-        .navigationTitle("Notifications")
-        .navigationBarTitleDisplayMode(.inline)
-        .ubeyeScreen()
         .task {
             await loadPreferences()
         }
@@ -390,23 +534,23 @@ private struct NotificationSettingsView: View {
     }
 
     private var permissionCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: push.isRegistered ? "bell.badge.fill" : "bell")
-                    .font(.system(size: 18, weight: .bold))
-                    .frame(width: 42, height: 42)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
+                Image(systemName: push.isRegistered ? "bell.badge" : "bell")
+                    .font(.system(size: 21, weight: .regular))
+                    .frame(width: 24, height: 24)
                     .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Circle())
+                    .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(push.isRegistered ? "Device alerts enabled" : "Device alerts off")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(UBEYETypography.rowTitle)
                     Text(push.isRegistered ? "UBEYE can send alerts to this phone" : "Turn on alerts before receiving selected types")
-                        .font(.caption.weight(.medium))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
-
-                Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if !push.isRegistered {
@@ -414,70 +558,71 @@ private struct NotificationSettingsView: View {
                     Task { await push.requestAuthorizationAndRegister(api: api) }
                 } label: {
                     Label("Enable notifications", systemImage: "bell.badge")
-                        .font(.system(size: 14, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
+                        .font(UBEYETypography.button)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(.white)
                         .background(Color.ubeyeNavy, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(16)
-        .ubeyeCard()
     }
 
     private var preferenceList: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Alert Types")
-                    .font(.system(size: 18, weight: .bold))
+                Text("Alert types")
+                    .font(UBEYETypography.sectionTitle)
+                    .foregroundStyle(Color.ubeyeMuted)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if isSaving {
                     ProgressView()
                         .controlSize(.small)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
-
-            Divider().padding(.horizontal, 16)
 
             if isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 40)
             } else {
-                ForEach(preferences) { preference in
-                    notificationPreferenceRow(preference)
-                    if preference.id != preferences.last?.id {
-                        Divider().padding(.leading, 70)
+                VStack(spacing: 0) {
+                    ForEach(preferences) { preference in
+                        notificationPreferenceRow(preference)
+                        if preference.id != preferences.last?.id {
+                            Rectangle()
+                                .fill(Color.ubeyeDivider)
+                                .frame(height: 0.5)
+                                .padding(.leading, 40)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
             }
         }
-        .ubeyeCard()
     }
 
     private func notificationPreferenceRow(_ preference: NotificationPreference) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 16) {
             Image(systemName: preference.type.icon)
-                .font(.system(size: 17, weight: .bold))
-                .frame(width: 40, height: 40)
+                .font(.system(size: 21, weight: .regular))
+                .frame(width: 24)
                 .foregroundStyle(Color.ubeyeInk)
-                .background(Color.ubeyeSubtle, in: Circle())
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(preference.type.title)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                     .foregroundStyle(Color.ubeyeInk)
                 Text(preference.type.subtitle)
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
             }
-
-            Spacer()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Toggle(
                 preference.type.title,
@@ -489,10 +634,12 @@ private struct NotificationSettingsView: View {
                 )
             )
             .labelsHidden()
+            .frame(minHeight: 44)
+            .fixedSize()
             .disabled(isSaving)
         }
-        .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .frame(minHeight: 56)
     }
 
     private func loadPreferences() async {
@@ -600,7 +747,7 @@ private struct AvatarRepositionSheet: View {
 
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Zoom")
-                                    .font(.caption.weight(.bold))
+                                    .font(UBEYETypography.sectionTitle)
                                     .foregroundStyle(Color.ubeyeMuted)
                                 Slider(
                                     value: Binding(
@@ -677,9 +824,10 @@ private struct AvatarRepositionSheet: View {
                                 Task { await saveCrop(sourceImage) }
                             } label: {
                                 Label(isSaving ? "Saving..." : "Save position", systemImage: "checkmark")
-                                    .font(.system(size: 15, weight: .bold))
+                                    .font(UBEYETypography.button)
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 48)
+                                    .padding(.vertical, 12)
+                                    .frame(minHeight: 48)
                                     .foregroundStyle(.white)
                                     .background(Color.ubeyeNavy, in: Capsule())
                             }
@@ -695,7 +843,7 @@ private struct AvatarRepositionSheet: View {
                             )
 
                             Text("Choose the original profile photo once, then you can reposition it here.")
-                                .font(.callout.weight(.medium))
+                                .font(UBEYETypography.body)
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(Color.ubeyeMuted)
                         }
@@ -707,8 +855,9 @@ private struct AvatarRepositionSheet: View {
                         InlineNotice(message: error, isError: true)
                     }
                 }
-                .padding(16)
+                .padding(20)
             }
+            .ubeyeScreen()
             .navigationTitle("Adjust photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -716,7 +865,8 @@ private struct AvatarRepositionSheet: View {
                     Button("Done") {
                         dismiss()
                     }
-                    .font(.system(size: 15, weight: .bold))
+                    .font(UBEYETypography.button)
+                    .frame(minWidth: 44, minHeight: 44)
                 }
             }
             .task {
@@ -858,7 +1008,7 @@ private struct AvatarPositionControl: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(title, systemImage: systemImage)
-                .font(.caption.weight(.bold))
+                .font(UBEYETypography.sectionTitle)
                 .foregroundStyle(Color.ubeyeMuted)
             Slider(value: $value, in: range)
                 .disabled(limit <= 0)
@@ -990,9 +1140,9 @@ private struct BlockedAccountsView: View {
 
                 content
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 32)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
         }
         .refreshable {
             await store.load(api: api)
@@ -1031,19 +1181,20 @@ private struct BlockedAccountsView: View {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .bold))
-                    .frame(width: 38, height: 38)
+                    .font(.system(size: 19, weight: .regular))
+                    .frame(width: 44, height: 44)
                     .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Circle())
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Back to account")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Blocked")
-                    .font(.system(size: 30, weight: .bold))
+                    .font(UBEYETypography.title)
                     .foregroundStyle(Color.ubeyeInk)
                 Text("Accounts you have blocked")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeMuted)
             }
 
@@ -1065,7 +1216,7 @@ private struct BlockedAccountsView: View {
             )
             .frame(maxWidth: .infinity, minHeight: 220)
         } else {
-            LazyVStack(spacing: 10) {
+            LazyVStack(spacing: 0) {
                 ForEach(store.blocked) { profile in
                     BlockedAccountRow(
                         profile: profile,
@@ -1073,6 +1224,13 @@ private struct BlockedAccountsView: View {
                     ) {
                         pendingUnblock = profile
                         isConfirmingUnblock = true
+                    }
+                    if profile.id != store.blocked.last?.id {
+                        Rectangle()
+                            .fill(Color.ubeyeDivider)
+                            .frame(height: 0.5)
+                            .padding(.leading, 62)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -1091,12 +1249,12 @@ private struct BlockedAccountRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(profile.name ?? "Blocked account")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                     .foregroundStyle(Color.ubeyeInk)
                     .lineLimit(1)
                 if let handle = profile.handle {
                     Text("@\(handle)")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(1)
                 }
@@ -1113,21 +1271,18 @@ private struct BlockedAccountRow: View {
                     }
                     Text(isUnblocking ? "Unblocking" : "Unblock")
                 }
-                .font(.system(size: 13, weight: .bold))
+                .font(UBEYETypography.smallButton)
                 .foregroundStyle(Color.ubeyeInk)
                 .padding(.horizontal, 12)
-                .frame(height: 34)
+                .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(Color.ubeyeSubtle, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isUnblocking)
         }
-        .padding(12)
-        .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.ubeyeBorder, lineWidth: 1)
-        )
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
     }
 }
 
@@ -1137,7 +1292,7 @@ struct EarningsPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Earnings")
-                .font(.headline)
+                .font(UBEYETypography.sectionTitle)
             HStack {
                 metric("Available", cents: earnings?.availableCents ?? 0)
                 metric("Pending", cents: earnings?.pendingCents ?? 0)
@@ -1151,9 +1306,9 @@ struct EarningsPanel: View {
     private func metric(_ label: String, cents: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(currency(cents))
-                .font(.title3.bold())
+                .font(UBEYETypography.metric)
             Text(label)
-                .font(.caption)
+                .font(UBEYETypography.caption)
                 .foregroundStyle(Color.ubeyeMuted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1171,7 +1326,7 @@ struct PayoutPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Payouts")
-                .font(.headline)
+                .font(UBEYETypography.sectionTitle)
             Text(statusText)
                 .foregroundStyle(Color.ubeyeMuted)
         }

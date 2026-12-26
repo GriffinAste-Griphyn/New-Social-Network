@@ -207,13 +207,6 @@ final class StoryInteractionLatencyTracker {
     }
 }
 
-struct PendingStoryDeletion {
-    let id = UUID()
-    let item: StoryStackItem
-    let originalStack: StoryStack
-    let originalIndex: Int
-}
-
 struct StoryViewerPageState {
     var viewers: [StoryViewerProfile]
     var totalViewers: Int

@@ -7,6 +7,235 @@ import XCTest
 @testable import UBEYE
 
 final class MediaPerformanceTests: XCTestCase {
+    func testImmutableMediaIdentityKeepsAccountOriginVersionAndRendition() {
+        let a = URL(string: "https://app.invalid/api/story-media/assets/id/display.avif?token=old&v=1")!
+        let rotated = URL(string: "https://app.invalid/api/story-media/assets/id/display.avif?v=1&token=new")!
+        let key = MediaAssetIdentity(url: a, namespace: "account-a")
+        XCTAssertEqual(key, MediaAssetIdentity(url: rotated, namespace: "account-a"))
+        XCTAssertNotEqual(key, MediaAssetIdentity(url: rotated, namespace: "account-b"))
+        XCTAssertNotEqual(key, MediaAssetIdentity(url: URL(string: "https://other.invalid/api/story-media/assets/id/display.avif?v=1")!, namespace: "account-a"))
+        XCTAssertNotEqual(key, MediaAssetIdentity(url: URL(string: "https://app.invalid/api/story-media/assets/id/display.avif?v=2")!, namespace: "account-a"))
+        XCTAssertNotEqual(key, MediaAssetIdentity(url: URL(string: "https://app.invalid/api/story-media/assets/id/display.avif?v=1&rendition=thumbnail")!, namespace: "account-a"))
+        XCTAssertNotEqual(MediaAssetIdentity(url: URL(string: "https://external.invalid/image?token=a")!, namespace: "account-a"),
+                          MediaAssetIdentity(url: URL(string: "https://external.invalid/image?token=b")!, namespace: "account-a"))
+    }
+
+    @MainActor
+    func testImageTransferIsSharedAcrossPixelBudgetsAndSurvivesOneConsumerCancellation() async throws {
+        let fixture = makeCacheImageData()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImageCacheTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("media-coalesce-\(UUID())")
+        let disk = MediaFileDiskCache(rootURL: directory, maximumBytes: 4 * 1024 * 1024, minimumAvailableCapacity: 0)
+        let gate = ImageCacheResponseGate()
+        ImageCacheTestURLProtocol.handler = { _, loader in gate.add(loader) }
+        let cache = MediaImageCache(session: session, diskCache: disk, namespace: "test-coalesce")
+        defer { cache.removeAll(); session.invalidateAndCancel(); ImageCacheTestURLProtocol.handler = nil; try? FileManager.default.removeItem(at: directory) }
+        let first = URL(string: "https://app.invalid/api/story-media/assets/id/display.png?token=one&v=1")!
+        let rotated = URL(string: "https://app.invalid/api/story-media/assets/id/display.png?v=1&token=two")!
+        let avatar = Task { await cache.loadImage(for: first, maxPixelDimension: 128) }
+        let visible = Task { await cache.loadImage(for: rotated, maxPixelDimension: 512) }
+        for _ in 0..<100 where gate.count == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(gate.count, 1)
+        // Give both pixel consumers an actor turn before cancelling one.
+        for _ in 0..<10 { await Task.yield() }
+        avatar.cancel()
+        gate.finish(data: fixture)
+        let cancelled = await avatar.value
+        let visibleImage = await visible.value
+        let image = try XCTUnwrap(visibleImage)
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(max(image.cgImage!.width, image.cgImage!.height), 512)
+        XCTAssertEqual(gate.totalRequests, 1, "Cancelling a small decode must not restart/cancel the visible transfer")
+        let reused = await cache.loadImage(for: first, maxPixelDimension: 512)
+        XCTAssertTrue(reused === image, "Credential rotation must reuse the same decoded rendition")
+        XCTAssertNil(cache.cachedImage(for: first, maxPixelDimension: 128))
+    }
+
+    @MainActor
+    func testVisibleImageDoesNotWaitForPersistenceAndScopeChangeIsolatesBytes() async throws {
+        let fixture = makeCacheImageData()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImageCacheTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("media-persist-\(UUID())")
+        let disk = MediaFileDiskCache(rootURL: directory, maximumBytes: 4 * 1024 * 1024, minimumAvailableCapacity: 0)
+        let persistence = ImageCachePersistenceGate()
+        let requests = ImageCacheResponseGate()
+        ImageCacheTestURLProtocol.handler = { _, loader in requests.add(loader); loader.finish(data: fixture) }
+        let cache = MediaImageCache(session: session, diskCache: disk, namespace: "account-a", persistence: { data, url, contentType, namespace in
+            await persistence.wait()
+            guard !Task.isCancelled else { return }
+            _ = await disk.storeImageData(data, for: url, contentType: contentType, namespace: namespace)
+        })
+        defer { cache.removeAll(); session.invalidateAndCancel(); ImageCacheTestURLProtocol.handler = nil; try? FileManager.default.removeItem(at: directory) }
+        let url = URL(string: "https://app.invalid/api/story-media/assets/id/display.png?token=first&v=1")!
+        let loaded = expectation(description: "Image is ready while persistence remains blocked")
+        let visible = Task { let image = await cache.loadImage(for: url); if image != nil { loaded.fulfill() }; return image }
+        // The unreleased persistence gate proves ordering; allow startup/CPU
+        // contention without turning this dependency test into a latency benchmark.
+        await fulfillment(of: [loaded], timeout: 10)
+        let visibleImage = await visible.value
+        let beforePersistence = await disk.cachedFileURL(for: url, namespace: "account-a")
+        XCTAssertNotNil(visibleImage)
+        XCTAssertNil(beforePersistence)
+        let thumbnail = await cache.loadImage(for: url, maxPixelDimension: 128)
+        XCTAssertNotNil(thumbnail)
+        XCTAssertEqual(requests.totalRequests, 1, "A new pixel budget must reuse bytes while disk persistence is pending")
+        await persistence.release()
+        var stored: URL?
+        for _ in 0..<100 {
+            stored = await disk.cachedFileURL(for: url, namespace: "account-a")
+            if stored != nil { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(stored)
+        cache.activate(namespace: "account-b")
+        XCTAssertNil(cache.cachedImage(for: url))
+        let isolatedDiskEntry = await disk.cachedFileURL(for: url, namespace: "account-b")
+        let isolatedImage = await cache.loadImage(for: url)
+        XCTAssertNil(isolatedDiskEntry)
+        XCTAssertNotNil(isolatedImage)
+        XCTAssertEqual(requests.totalRequests, 2, "A new account must neither reuse decoded bytes nor the old disk entry")
+    }
+
+    @MainActor
+    func testHLSColdStartupAndPoolStagingDoNotWaitForBusyDiskCache() async throws {
+        let diskOccupied = expectation(description: "Disk cache actor is occupied")
+        let releaseDisk = DispatchSemaphore(value: 0)
+        let diskWork = Task.detached {
+            await MediaFileDiskCache.shared.performSynchronousTestWork {
+                diskOccupied.fulfill()
+                // Model synchronous cache writes/pruning, not a suspended actor
+                // task (which would permit reentrant eligibility checks).
+                XCTAssertEqual(releaseDisk.wait(timeout: .now() + 10), .success)
+            }
+        }
+        defer { releaseDisk.signal() }
+        await fulfillment(of: [diskOccupied], timeout: 2)
+
+        let coldURL = URL(string: "https://media.invalid/cold.m3u8")!
+        let preparedURL = URL(string: "https://media.invalid/prepared.M3U8?token=signed")!
+        let controller = AutoPlayVideoPlaybackController()
+        let pool = StoryVideoPlaybackPool()
+        defer { controller.stop(reason: "test_complete"); pool.removeAll() }
+        controller.play(source: .urlBacked(coldURL), expectedDuration: 8,
+            playerPool: nil, refreshSource: { nil }, isPaused: true,
+            onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
+
+        // Promoting the active source bypasses speculative network budgets while
+        // exercising the production player builder and URL resolution path.
+        let source = StoryVideoPlaybackSource.urlBacked(preparedURL)
+        pool.prepare(sources: [source], activeIdentity: source.identity)
+        let prepared = await pool.takePreparedPlayer(for: source, waitUpTo: .seconds(1))
+        let coldAsset = try XCTUnwrap(controller.player?.currentItem?.asset as? AVURLAsset)
+        let preparedAsset = try XCTUnwrap(prepared?.player.currentItem?.asset as? AVURLAsset)
+        defer { prepared?.player.replaceCurrentItem(with: nil) }
+        XCTAssertEqual(coldAsset.url, coldURL)
+        XCTAssertEqual(preparedAsset.url, preparedURL)
+        XCTAssertEqual(prepared?.cacheState, "miss")
+        XCTAssertNotNil(prepared,
+            "HLS must reach player handoff while synchronous disk work remains blocked")
+
+        releaseDisk.signal()
+        await diskWork.value
+    }
+
+    func testCacheMaintenanceBoundsEachEvictionPassAndNeverExceedsItsByteBudget() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("media-maintenance-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bytes = Data(repeating: 1, count: 32)
+        for index in 0..<40 {
+            let file = directory.appendingPathComponent("old-\(index).jpg")
+            try bytes.write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(index))], ofItemAtPath: file.path)
+        }
+        let disk = MediaFileDiskCache(rootURL: directory, maximumBytes: 128, minimumAvailableCapacity: 0)
+        let url = URL(string: "https://app.invalid/api/story-media/assets/new/display.jpg?v=1")!
+        let first = await disk.storeImageData(bytes, for: url, contentType: "image/jpeg", namespace: "account")
+        XCTAssertNil(first, "Skip persistence if one bounded pass cannot free enough room")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 8,
+            "A persistence request must remove no more than 32 cached files")
+        let next = await disk.storeImageData(bytes, for: url, contentType: "image/jpeg", namespace: "account")
+        XCTAssertNotNil(next)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+        let total = try files.reduce(0) { total, file in total + (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+        XCTAssertLessThanOrEqual(total, 128)
+    }
+
+    @MainActor
+    private func makeCacheImageData() -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 640, height: 960), format: format).pngData { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 640, height: 960))
+        }
+    }
+
+    @MainActor
+    func testCompletedPlayersGetNetworkPriorityAndNavigationReprioritizesWithoutRebuilding() async throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Player network priorities require iOS 26") }
+        let a = StoryVideoPlaybackSource.urlBacked(URL(string: "https://media.invalid/next.m3u8")!)
+        let b = StoryVideoPlaybackSource.urlBacked(URL(string: "https://media.invalid/later.m3u8")!)
+        var players: [String: AVPlayer] = [:]
+        var builds = 0
+        let pool = StoryVideoPlaybackPool(maxPreparedPlayers: 2, stagedPlayerBuilder: { source, publish in
+            builds += 1
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: AVMutableComposition()))
+            players[source.identity] = player
+            let prepared = StoryVideoPlaybackPool.PreparedPlayer(player: player, playbackURL: source.url, cacheState: "test", wasPrerolled: true)
+            publish(prepared)
+            return prepared
+        })
+        defer { pool.removeAll(); players.values.forEach { $0.replaceCurrentItem(with: nil) } }
+        pool.prepare(sources: [a, b], activeIdentity: nil)
+        for _ in 0..<100 where players.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        let first = try XCTUnwrap(players[a.identity])
+        let second = try XCTUnwrap(players[b.identity])
+        XCTAssertEqual(first.networkResourcePriority, .default)
+        XCTAssertEqual(second.networkResourcePriority, .low)
+        pool.prepare(sources: [b, a], activeIdentity: nil)
+        XCTAssertEqual(second.networkResourcePriority, .default)
+        XCTAssertEqual(first.networkResourcePriority, .low)
+        pool.prepare(sources: [b, a], activeIdentity: b.identity)
+        XCTAssertEqual(second.networkResourcePriority, .high)
+        let handoff = await pool.takePreparedPlayer(for: b)
+        XCTAssertTrue(handoff?.player === second)
+        XCTAssertEqual(builds, 2)
+    }
+
+    @MainActor
+    func testColdStartupRetainsHDWithShortBufferAndKeepsTimingAcrossFallback() async throws {
+        for restricted in [false, true] {
+            let url = URL(string: "https://media.invalid/api/story-media/cloudflare-stream/id/manifest/video.m3u8?selection=exact-v1&token=signed")!
+            let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url in
+                MediaPlaybackQuality.startupPlaybackURL(for: url, policy: .init(usesAdaptiveStartup: false,
+                    isRestricted: restricted, preparedPeakBitRate: restricted ? 3_000_000 : 8_000_000))
+            })
+            defer { controller.stop(reason: "test_complete") }
+            controller.play(source: .init(identity: "startup", url: url, durationSeconds: 8, pixelWidth: 1080, pixelHeight: 1920),
+                expectedDuration: 8, playerPool: nil, refreshSource: { nil }, isPaused: true,
+                onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
+            let began = try XCTUnwrap(controller.visibleStartupStartedAt)
+            for _ in 0..<100 where controller.player == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let player = try XCTUnwrap(controller.player)
+            let item = try XCTUnwrap(player.currentItem)
+            let asset = try XCTUnwrap(item.asset as? AVURLAsset)
+            XCTAssertEqual(ExactVideoQualityPolicy.target(in: asset.url), restricted ? 720 : 1080)
+            XCTAssertEqual(item.preferredForwardBufferDuration, 2)
+            XCTAssertFalse(controller.isReadyForPlayback)
+            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            for _ in 0..<100 where controller.player == nil || controller.player === player { try await Task.sleep(for: .milliseconds(5)) }
+            let fallback = try XCTUnwrap(controller.player?.currentItem?.asset as? AVURLAsset)
+            XCTAssertEqual(ExactVideoQualityPolicy.target(in: fallback.url), restricted ? nil : 720)
+            XCTAssertEqual(controller.visibleStartupStartedAt, began)
+            controller.stop(reason: "leave")
+            XCTAssertNil(controller.visibleStartupStartedAt)
+        }
+    }
+
     @MainActor
     func testQualityFallbackRetainsCurrentDecodedFrameAndReleasesItOnStop() async throws {
         let environment = ProcessInfo.processInfo.environment
@@ -20,6 +249,7 @@ final class MediaPerformanceTests: XCTestCase {
         let size = try await track.load(.naturalSize)
         let duration = try await asset.load(.duration).seconds
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = VisibleVideoQualityPolicy.preparedBufferSeconds(restricted: false)
         let oldPlayer = AVPlayer(playerItem: item)
         let sourceURL = URL(string: "https://media.invalid/api/story-media/cloudflare-stream/id/manifest/video.m3u8?selection=exact-v1&token=signed")!
         let selected = ExactVideoQualityPolicy.url(sourceURL, target: 1080)
@@ -44,6 +274,7 @@ final class MediaPerformanceTests: XCTestCase {
         controller.revealVideo(player: oldPlayer, reason: "test_decoded_frame")
         for _ in 0..<100 where !controller.isReadyForPlayback { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(controller.isReadyForPlayback)
+        XCTAssertEqual(item.preferredForwardBufferDuration, NetworkQualityMonitor.shared.activeForwardBufferDuration)
         NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
         for _ in 0..<100 where controller.heldFrame == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(controller.heldFrame?.player === oldPlayer)
@@ -68,7 +299,10 @@ final class MediaPerformanceTests: XCTestCase {
         let source = StoryVideoPlaybackSource(identity: "same-story",
             url: URL(string: "https://media.invalid/api/story-media/cloudflare-stream/id/manifest/video.m3u8?selection=exact-v1&token=signed")!,
             durationSeconds: 8, pixelWidth: 1080, pixelHeight: 1920)
-        let controller = AutoPlayVideoPlaybackController()
+        let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url in
+            MediaPlaybackQuality.startupPlaybackURL(for: url, policy: .init(
+                usesAdaptiveStartup: false, isRestricted: false, preparedPeakBitRate: 8_000_000))
+        }, usesAdaptiveStartup: { false })
         defer { controller.stop(reason: "test_complete"); pool.removeAll() }
         controller.play(source: source, expectedDuration: 8, playerPool: pool, refreshSource: { nil },
             isPaused: true, onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
@@ -81,7 +315,6 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertFalse(controller.isReadyForPlayback)
         controller.play(source: source, expectedDuration: 8, playerPool: pool, refreshSource: { nil },
             isPaused: true, onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
-        for _ in 0..<10 { await Task.yield() }
         XCTAssertTrue(controller.player === player)
     }
 
@@ -118,6 +351,26 @@ final class MediaPerformanceTests: XCTestCase {
             sourceWidth: 1280, sourceHeight: 720, buffered: 0.21, remaining: 0.25))
         XCTAssertFalse(ExactVideoQualityPolicy.isReady(size: CGSize(width: 720, height: 1280), target: 1080,
             sourceWidth: nil, sourceHeight: nil, buffered: 8, remaining: 8))
+    }
+
+    func testExactGateUsesTheSelectedEncodingInsteadOfUnattainableSourceDimensions() {
+        let encoded = CGSize(width: 480, height: 852)
+        XCTAssertFalse(ExactVideoQualityPolicy.isReady(size: encoded, target: 1080,
+            sourceWidth: 540, sourceHeight: 960, buffered: 2, remaining: 8))
+        XCTAssertTrue(ExactVideoQualityPolicy.isReady(size: encoded, target: 1080,
+            sourceWidth: 540, sourceHeight: 960, buffered: 2, remaining: 8, selectedRenditionSize: encoded))
+        // An HD manifest still rejects a low decoded bootstrap frame. Source
+        // metadata cannot weaken the selected variant's requirement either.
+        XCTAssertFalse(ExactVideoQualityPolicy.isReady(size: encoded, target: 1080,
+            sourceWidth: 480, sourceHeight: 852, buffered: 2, remaining: 8,
+            selectedRenditionSize: CGSize(width: 1080, height: 1920)))
+        XCTAssertFalse(ExactVideoQualityPolicy.isReady(size: encoded, target: 1080,
+            sourceWidth: 540, sourceHeight: 960, buffered: 0.1, remaining: 8, selectedRenditionSize: encoded))
+        XCTAssertEqual(ExactVideoQualityPolicy.singleRenditionSize([encoded]), encoded)
+        XCTAssertNil(ExactVideoQualityPolicy.singleRenditionSize([encoded, CGSize(width: 1080, height: 1920)]))
+        XCTAssertNil(ExactVideoQualityPolicy.singleRenditionSize([]))
+        XCTAssertNil(ExactVideoQualityPolicy.singleRenditionSize([.zero]))
+        XCTAssertNil(ExactVideoQualityPolicy.singleRenditionSize([CGSize(width: CGFloat.infinity, height: 1080)]))
     }
 
     func testExactFallbackIsBoundedAndUpgradeDoesNotOscillateOrInterruptShortClips() {
@@ -289,12 +542,36 @@ final class MediaPerformanceTests: XCTestCase {
     }
 
     func testPreheatDepthUsesMeasuredBandwidthAndResourceLimits() {
-        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: nil, isLimited: false), 1)
-        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: .nan, isLimited: false), 1)
-        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: .infinity, isLimited: false), 1)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: nil, isLimited: false), 2)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: .nan, isLimited: false), 2)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: .infinity, isLimited: false), 2)
         XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 7_999_999, isLimited: false), 2)
         XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 8_000_000, isLimited: false), 3)
         XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 80_000_000, isLimited: true), 1)
+    }
+
+    func testCellularLookaheadUsesBandwidthAndPreservesDeviceLimits() {
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: nil, isLimited: false, isMetered: true), 1)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 2_000_000, isLimited: false, isMetered: true), 1)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 5_000_000, isLimited: false, isMetered: true), 2)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 80_000_000, isLimited: false, isMetered: true), 2)
+        XCTAssertEqual(StoryPreheatPolicy.playerLimit(throughput: 80_000_000, isLimited: true, isMetered: true), 1)
+        let normal = StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: false,
+            thermalState: .nominal, memoryPressure: false, throughput: 8_000_000)
+        XCTAssertEqual(normal, .standard)
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: false,
+            thermalState: .fair, memoryPressure: false, throughput: nil), .standard)
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: true,
+            thermalState: .fair, memoryPressure: false, throughput: 80_000_000), .constrained)
+        XCTAssertEqual(Array(StoryWarmOrder.indices(active: 0, count: 5, mode: normal, direction: 1).prefix(3)), [0, 1, 2])
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: true, lowPowerMode: false,
+            thermalState: .nominal, memoryPressure: false, throughput: 80_000_000), .constrained)
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: true,
+            thermalState: .nominal, memoryPressure: false, throughput: 80_000_000), .constrained)
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: false,
+            thermalState: .serious, memoryPressure: false, throughput: 80_000_000), .critical)
+        XCTAssertEqual(StoryPreheatPolicy.preparationMode(lowDataMode: false, lowPowerMode: false,
+            thermalState: .nominal, memoryPressure: true, throughput: 80_000_000), .critical)
     }
 
     func testEarlierPreheatResumeStillRequiresHealthyVisiblePlayback() {
@@ -325,13 +602,19 @@ final class MediaPerformanceTests: XCTestCase {
         let b = StoryVideoPlaybackSource.urlBacked(URL(string: "https://media.example/loading.m3u8")!)
         let complete = AVPlayer(playerItem: AVPlayerItem(asset: AVMutableComposition()))
         let staged = AVPlayer(playerItem: AVPlayerItem(asset: AVMutableComposition()))
+        let stagedPublished = expectation(description: "Second player is owned by the pool before suspension")
         let pool = StoryVideoPlaybackPool(maxPreparedPlayers: 2, stagedPlayerBuilder: { source, publish in
             let prepared = StoryVideoPlaybackPool.PreparedPlayer(player: source.identity == a.identity ? complete : staged, playbackURL: source.url, cacheState: "miss")
-            if source.identity == b.identity { publish(prepared); try? await Task.sleep(for: .seconds(2)) }
+            if source.identity == b.identity {
+                publish(prepared)
+                stagedPublished.fulfill()
+                try? await Task.sleep(for: .seconds(2))
+            }
             return prepared
         })
+        defer { complete.replaceCurrentItem(with: nil); staged.replaceCurrentItem(with: nil); pool.removeAll() }
         pool.prepare(sources: [a, b], activeIdentity: nil)
-        try await Task.sleep(for: .milliseconds(30))
+        await fulfillment(of: [stagedPublished], timeout: 2)
         pool.prepare(sources: [a, b], activeIdentity: nil, suspendNewWork: true)
         XCTAssertNotNil(complete.currentItem)
         XCTAssertNil(staged.currentItem)
@@ -416,7 +699,7 @@ final class MediaPerformanceTests: XCTestCase {
         let stack = makeStoryStack(id: "local", items: items)
         let next = makeStoryStack(id: "next", items: [makeStoryStackItem(id: "next-processing", assetKind: .video, processingStatus: "processing"), makeStoryStackItem(id: "next-live", assetKind: .video)])
         XCTAssertEqual(MediaEngine.viewerVideoSources(stack: stack, around: 2, upcomingStacks: [next]).map(\.identity), ["story:local-2", "story:local-3", "story:next-live", "story:local-1"])
-        XCTAssertEqual(MediaEngine.viewerVideoSources(stack: stack, around: 0, upcomingStacks: [next]).map(\.identity), items.map(\.playbackIdentity))
+        XCTAssertEqual(MediaEngine.viewerVideoSources(stack: stack, around: 0, upcomingStacks: [next]).map(\.identity), ["story:local-0", "story:local-1", "story:next-live", "story:local-2", "story:local-3"])
         XCTAssertEqual(MediaEngine.viewerVideoSources(stack: stack, around: 2, upcomingStacks: [next], mode: .constrained).map(\.identity), ["story:local-2", "story:local-3"])
         XCTAssertEqual(MediaEngine.viewerVideoSources(stack: stack, around: 2, upcomingStacks: [next], mode: .critical).map(\.identity), ["story:local-2"])
     }
@@ -424,6 +707,9 @@ final class MediaPerformanceTests: XCTestCase {
     // Optional local intake lets us benchmark the actual Apple exporter, including
     // user-provided camera fixtures, without sending their contents to a service.
     func testUploadQualityAuditFromLocalFixtures() async throws {
+        guard ProcessInfo.processInfo.environment["UBEYE_RUN_LOCAL_MEDIA_AUDIT"] == "1" else {
+            throw XCTSkip("Set UBEYE_RUN_LOCAL_MEDIA_AUDIT=1 to run the supplied camera corpus audit")
+        }
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MediaSourceQualityAudit")
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil),
               files.contains(where: { $0.lastPathComponent.hasPrefix("source-") }) else {
@@ -620,47 +906,86 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
     }
 
-    func testHomeFeedPresentationPolicyUsesUniqueAboveTheFoldThumbnailsInOrder() {
-        let myStory = URL(string: "https://example.com/my-story.jpg")!
-        let firstFollowing = URL(string: "https://example.com/following-1.jpg")!
-        let secondFollowing = URL(string: "https://example.com/following-2.jpg")!
-        let belowFoldFollowing = URL(string: "https://example.com/following-3.jpg")!
-        let firstDiscover = URL(string: "https://example.com/discover-1.jpg")!
-        let belowFoldDiscover = URL(string: "https://example.com/discover-3.jpg")!
+    @MainActor
+    func testMyStoryKeepsUploadPreviewAndMatchingTextUntilServerThumbnailLoads() async throws {
+        let loader = MyStoryThumbnailLoader()
+        let preview = try XCTUnwrap(UIImage(data: makeTestImageData(width: 8, height: 8)))
+        let finished = try XCTUnwrap(UIImage(data: makeTestImageData(width: 9, height: 9)))
+        let overlay = StoryTextOverlay(id: "local", label: "LOCAL PREVIEW", positionX: 0.5, positionY: 0.5,
+            kind: nil, href: nil, sourceInteractionId: nil, sourceActorName: nil, sourceActorHandle: nil, sourceActorAvatarUrl: nil)
+        let local = MyStoryThumbnailLoader.Request(ownerID: "owner", url: URL(fileURLWithPath: "/pending.jpg"),
+            overlays: [overlay], hasContent: true, processingStatus: nil)
+        let handoff = MyStoryThumbnailLoader.Request(ownerID: "owner", url: nil,
+            overlays: nil, hasContent: true, processingStatus: nil)
+        let processing = MyStoryThumbnailLoader.Request(ownerID: "owner", url: URL(string: "https://example.com/thumbnail.jpg"),
+            overlays: [], hasContent: true, processingStatus: "processing")
+        await loader.load(local, retryDelays: []) { _ in preview }
+        await loader.load(handoff, retryDelays: []) { _ in XCTFail("No thumbnail to request during handoff"); return nil }
+        XCTAssertTrue(loader.presentation(for: handoff)?.image === preview)
+        XCTAssertTrue(loader.presentation(for: processing)?.image === preview, "Retain before SwiftUI starts the new task")
 
-        let urls = HomeFeedMediaPresentationPolicy.requiredThumbnailURLs(
-            myStoryURL: myStory,
-            followingURLs: [firstFollowing, secondFollowing, belowFoldFollowing],
-            discoverURLs: [firstDiscover, myStory, belowFoldDiscover]
-        )
+        await loader.load(processing, retryDelays: []) { _ in nil }
+        XCTAssertTrue(loader.presentation(for: processing)?.image === preview, "Processing or failed fetch must not blank the card")
+        XCTAssertEqual(loader.presentation(for: processing)?.request.overlays, [overlay])
 
-        XCTAssertEqual(urls, [myStory, firstFollowing, secondFollowing, firstDiscover])
+        let ready = MyStoryThumbnailLoader.Request(ownerID: "owner", url: processing.url,
+            overlays: [], hasContent: true, processingStatus: "ready")
+        var completion: CheckedContinuation<UIImage?, Never>?
+        let task = Task { @MainActor in
+            await loader.load(ready, retryDelays: []) { _ in
+                await withCheckedContinuation { completion = $0 }
+            }
+        }
+        while completion == nil { await Task.yield() }
+        XCTAssertTrue(loader.presentation(for: ready)?.image === preview)
+        XCTAssertEqual(loader.presentation(for: ready)?.request.overlays, [overlay])
+        completion?.resume(returning: finished)
+        await task.value
+        XCTAssertTrue(loader.presentation(for: ready)?.image === finished)
+        XCTAssertEqual(loader.presentation(for: ready)?.request.overlays, [])
     }
 
-    func testFeedMediaCommitPolicyDefersOnlyAnIncompleteRefresh() {
-        let incomplete = MediaImagePreparationResult(
-            requestedCount: 3,
-            readyCount: 2,
-            timedOut: true
-        )
-        let complete = MediaImagePreparationResult(
-            requestedCount: 3,
-            readyCount: 3,
-            timedOut: false
-        )
+    @MainActor
+    func testMyStoryClearsRetainedPreviewWhenStoryIsRemovedOrAccountChanges() async throws {
+        let loader = MyStoryThumbnailLoader()
+        let image = try XCTUnwrap(UIImage(data: makeTestImageData(width: 8, height: 8)))
+        let request = MyStoryThumbnailLoader.Request(ownerID: "owner", url: URL(fileURLWithPath: "/pending.jpg"),
+            overlays: nil, hasContent: true, processingStatus: nil)
+        let removed = MyStoryThumbnailLoader.Request(ownerID: "owner", url: nil,
+            overlays: nil, hasContent: false, processingStatus: nil)
+        let otherAccount = MyStoryThumbnailLoader.Request(ownerID: "other", url: request.url,
+            overlays: nil, hasContent: true, processingStatus: nil)
+        await loader.load(request, retryDelays: []) { _ in image }
+        XCTAssertNil(loader.presentation(for: removed))
+        await loader.load(removed, retryDelays: []) { _ in nil }
+        XCTAssertNil(loader.displayed)
+        await loader.load(request, retryDelays: []) { _ in image }
+        XCTAssertNil(loader.presentation(for: otherAccount), "Hide the old account before the new task starts")
+        await loader.load(otherAccount, retryDelays: []) { _ in nil }
+        XCTAssertNil(loader.displayed)
+    }
 
-        XCTAssertEqual(
-            FeedMediaCommitPolicy.decision(hasPresentedFeed: false, preparation: incomplete),
-            .commit
-        )
-        XCTAssertEqual(
-            FeedMediaCommitPolicy.decision(hasPresentedFeed: true, preparation: incomplete),
-            .deferUntilReady
-        )
-        XCTAssertEqual(
-            FeedMediaCommitPolicy.decision(hasPresentedFeed: true, preparation: complete),
-            .commit
-        )
+    @MainActor
+    func testMyStoryIgnoresLateThumbnailCompletionAfterNewUpload() async throws {
+        let loader = MyStoryThumbnailLoader()
+        let staleImage = try XCTUnwrap(UIImage(data: makeTestImageData(width: 8, height: 8)))
+        let latestImage = try XCTUnwrap(UIImage(data: makeTestImageData(width: 9, height: 9)))
+        let stale = MyStoryThumbnailLoader.Request(ownerID: "owner", url: URL(string: "https://example.com/stale.jpg"),
+            overlays: nil, hasContent: true, processingStatus: "processing")
+        let latest = MyStoryThumbnailLoader.Request(ownerID: "owner", url: URL(fileURLWithPath: "/latest.jpg"),
+            overlays: [], hasContent: true, processingStatus: nil)
+        var completion: CheckedContinuation<UIImage?, Never>?
+        let task = Task { @MainActor in
+            await loader.load(stale, retryDelays: []) { _ in
+                await withCheckedContinuation { completion = $0 }
+            }
+        }
+        while completion == nil { await Task.yield() }
+        await loader.load(latest, retryDelays: []) { _ in latestImage }
+        completion?.resume(returning: staleImage)
+        await task.value
+        XCTAssertTrue(loader.presentation(for: latest)?.image === latestImage)
+        XCTAssertEqual(loader.displayed?.request, latest)
     }
 
     @MainActor
@@ -1236,6 +1561,56 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertLessThan(topPixel[1], 10)
         XCTAssertLessThan(topPixel[2], 10)
         XCTAssertGreaterThan(centerPixel[3], 245)
+    }
+
+    func testComposerCanvasCoversCameraViewportWithoutChangingStoryAspectRatio() {
+        for size in [
+            CGSize(width: 393, height: 708),
+            CGSize(width: 430, height: 780),
+            CGSize(width: 320, height: 420),
+            CGSize(width: 360, height: 640),
+        ] {
+            let frame = StoryComposerCanvasLayout(containerSize: size).frame
+            XCTAssertLessThanOrEqual(frame.minX, 0)
+            XCTAssertLessThanOrEqual(frame.minY, 0)
+            XCTAssertGreaterThanOrEqual(frame.maxX, size.width)
+            XCTAssertGreaterThanOrEqual(frame.maxY, size.height)
+            XCTAssertEqual(frame.midX, size.width / 2, accuracy: 0.000_1)
+            XCTAssertEqual(frame.midY, size.height / 2, accuracy: 0.000_1)
+            XCTAssertEqual(frame.width / frame.height, 9.0 / 16, accuracy: 0.000_1)
+        }
+        XCTAssertEqual(StoryComposerCanvasLayout(containerSize: .zero).frame, .zero)
+    }
+
+    @MainActor
+    func testComposerPhotoPreviewHasNoBlackStripsAtViewportEdges() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let source = UIGraphicsImageRenderer(size: CGSize(width: 90, height: 160), format: format)
+            .image { context in
+                UIColor.blue.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 90, height: 160))
+            }
+
+        // The tall case reproduces the screenshot's top/bottom gaps; the short
+        // case checks the equivalent left/right gaps on compact viewports.
+        for size in [CGSize(width: 393, height: 708), CGSize(width: 320, height: 420)] {
+            let renderer = ImageRenderer(
+                content: StoryCanvasImage(image: Image(uiImage: source))
+                    .storyComposerCanvasFrame(in: size)
+            )
+            renderer.scale = 1
+            let rendered = try XCTUnwrap(renderer.uiImage?.cgImage)
+            XCTAssertEqual(rendered.width, Int(size.width))
+            XCTAssertEqual(rendered.height, Int(size.height))
+            for x in [0, rendered.width / 2, rendered.width - 1] {
+                for y in [0, rendered.height / 2, rendered.height - 1] {
+                    let pixel = try XCTUnwrap(rgbaPixel(in: rendered, x: x, y: y))
+                    XCTAssertGreaterThan(pixel[2], 245, "Unfilled preview edge at \(x), \(y) in \(size)")
+                    XCTAssertGreaterThan(pixel[3], 245)
+                }
+            }
+        }
     }
 
     func testStoryCanvasLayoutClearsViewerChromeWithMinimumUpwardShift() {
@@ -1850,47 +2225,22 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertEqual(selected.quality, "adaptive_hls")
     }
 
-    @MainActor
     func testCloudflareStartupPlaybackLocksThePrerolledRendition() throws {
-        let json = #"""
-        {"version":"test","startupMode":"focused","startupExperiment":"quality-first",
-        "imageDerivativeUploadEnabled":true,"qoeAccessLogSampleRate":0.1,"uploadChunkBytes":5242880,
-        "mediaFileCacheMaxBytes":1073741824,"imagePreheatLimit":{"constrained":2,"standard":4},
-        "stackPreheatLimit":{"constrained":2,"standard":2},"preparedPlayerLimit":{"constrained":1,"standard":2},
-        "persistentVideoPreheatLimit":{"constrained":0,"standard":1},"offlineHLSPreheatLimit":{"constrained":0,"standard":0},
-        "offlineHLSCacheMaxAssets":2,"startupStreamingPeakBitRate":{"constrained":1600000,"standard":4000000},
-        "startupStreamingMaximumResolution":{"constrained":{"width":540,"height":960},"standard":{"width":720,"height":1280}}}
-        """#
-        MediaControlConfig.shared.apply(try JSONDecoder().decode(MobileMediaConfigResponse.Media.self, from: Data(json.utf8)))
-        let adaptiveURL = try XCTUnwrap(
-            URL(
-                string: "https://www.ubeye.ai/api/story-media/cloudflare-stream/abc/manifest/video.m3u8?token=signed"
-            )
-        )
-        let startupURL = MediaPlaybackQuality.startupPlaybackURL(for: adaptiveURL)
-        let components = try XCTUnwrap(
-            URLComponents(url: startupURL, resolvingAgainstBaseURL: false)
-        )
-
-        XCTAssertEqual(
-            components.queryItems?.first(where: { $0.name == "token" })?.value,
-            "signed"
-        )
-        XCTAssertEqual(
-            components.queryItems?.first(where: {
-                $0.name == MediaPlaybackQuality.clientBandwidthHintQueryName
-            })?.value,
-            "8.000"
-        )
-        XCTAssertTrue(MediaPlaybackQuality.isStartupQualityLocked(startupURL))
-        XCTAssertEqual(
-            MediaPlaybackQuality.adaptivePlaybackURL(for: startupURL),
-            adaptiveURL
-        )
+        let adaptiveURL = try XCTUnwrap(URL(string: "https://www.ubeye.ai/api/story-media/cloudflare-stream/abc/manifest/video.m3u8?token=signed"))
+        for restricted in [false, true] {
+            let startupURL = MediaPlaybackQuality.startupPlaybackURL(for: adaptiveURL, policy: .init(
+                usesAdaptiveStartup: false, isRestricted: restricted, preparedPeakBitRate: restricted ? 3_000_000 : 8_000_000))
+            let components = try XCTUnwrap(URLComponents(url: startupURL, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(components.queryItems?.first(where: { $0.name == "token" })?.value, "signed")
+            XCTAssertEqual(components.queryItems?.first(where: { $0.name == MediaPlaybackQuality.clientBandwidthHintQueryName })?.value,
+                restricted ? "3.000" : "8.000")
+            XCTAssertTrue(MediaPlaybackQuality.isStartupQualityLocked(startupURL))
+            XCTAssertEqual(MediaPlaybackQuality.adaptivePlaybackURL(for: startupURL), adaptiveURL)
+        }
     }
 
     @MainActor
-    func testAdaptiveStartupCanaryKeepsAllRenditionsAndSignedAccess() throws {
+    func testAdaptiveStartupCanaryKeepsAllRenditionsAndSignedAccess() async throws {
         let json = #"""
         {"version":"test","startupMode":"adaptive","startupExperiment":"adaptive-canary",
         "imageDerivativeUploadEnabled":true,"qoeAccessLogSampleRate":0.1,"uploadChunkBytes":5242880,
@@ -1911,6 +2261,27 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertFalse(MediaPlaybackQuality.allowsPreparedPlaybackURL(url))
         XCTAssertTrue(MediaPlaybackQuality.allowsPreparedPlaybackURL(startup))
         XCTAssertEqual(MediaControlConfig.shared.startupExperiment, "adaptive-canary")
+        // Production URLs carry exact-v1 even when adaptive playback is enabled.
+        let capableURL = URL(string: "https://media.invalid/api/story-media/cloudflare-stream/abc/manifest/video.m3u8?token=signed&selection=exact-v1")!
+        let adaptive = MediaPlaybackQuality.startupPlaybackURL(for: capableURL)
+        XCTAssertEqual(adaptive, capableURL)
+        XCTAssertNil(ExactVideoQualityPolicy.target(in: adaptive))
+        XCTAssertFalse(MediaPlaybackQuality.isStartupQualityLocked(adaptive))
+        let source = StoryVideoPlaybackSource(identity: "adaptive-handoff", url: capableURL, durationSeconds: 8)
+        let warmed = AVPlayer(playerItem: AVPlayerItem(url: adaptive))
+        let pool = StoryVideoPlaybackPool(maxPreparedPlayers: 1) { _ in
+            StoryVideoPlaybackPool.PreparedPlayer(player: warmed, playbackURL: adaptive, cacheState: "test", wasPrerolled: true)
+        }
+        pool.prepare(sources: [source], activeIdentity: nil)
+        for _ in 0..<20 { await Task.yield() }
+        let controller = AutoPlayVideoPlaybackController()
+        defer { controller.stop(reason: "test_complete"); pool.removeAll() }
+        controller.play(source: source, expectedDuration: 8, playerPool: pool, refreshSource: { nil },
+            isPaused: true, onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
+        for _ in 0..<100 where controller.player == nil { try await Task.sleep(for: .milliseconds(5)) }
+        // Discarding this player would repeat the network request after the tap.
+        XCTAssertTrue(controller.player === warmed)
+        XCTAssertNotNil(warmed.currentItem)
     }
 
     @MainActor
@@ -2150,9 +2521,9 @@ final class MediaPerformanceTests: XCTestCase {
     }
 
     func testCellularPreparationUsesOneDeeperBufferAndPromotesVisibleBudget() {
-        XCTAssertEqual(VisibleVideoQualityPolicy.preparedBufferSeconds(restricted: false), 4)
+        XCTAssertEqual(VisibleVideoQualityPolicy.preparedBufferSeconds(restricted: false), 1.5)
         XCTAssertEqual(VisibleVideoQualityPolicy.activeBufferSeconds(restricted: false), 8)
-        XCTAssertEqual(VisibleVideoQualityPolicy.preparedBufferSeconds(restricted: true), 2)
+        XCTAssertEqual(VisibleVideoQualityPolicy.preparedBufferSeconds(restricted: true), 1)
         XCTAssertEqual(VisibleVideoQualityPolicy.activeBufferSeconds(restricted: true), 4)
     }
 
@@ -2793,7 +3164,7 @@ final class MediaPerformanceTests: XCTestCase {
     }
 
     func testVideoStartupFastPathRequiresMatchingCompletedPreroll() {
-        XCTAssertEqual(VideoStartupPolicy.freshForwardBufferDuration, 8)
+        XCTAssertEqual(VideoStartupPolicy.freshForwardBufferDuration, 2)
         XCTAssertEqual(VideoStartupPolicy.firstFrameTimeout(isLimitedNetwork: false), 8)
         XCTAssertEqual(VideoStartupPolicy.firstFrameTimeout(isLimitedNetwork: true), 12)
         XCTAssertEqual(
@@ -3291,5 +3662,44 @@ private actor PerformanceUploadRecorder {
 
     func timestamps() -> [Date] {
         recordedAt
+    }
+}
+
+private actor ImageCachePersistenceGate {
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if !released { await withCheckedContinuation { waiters.append($0) } }
+    }
+    func release() { released = true; for waiter in waiters { waiter.resume() }; waiters.removeAll() }
+}
+
+private final class ImageCacheResponseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var loaders: [ImageCacheTestURLProtocol] = []
+    private var requested = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return loaders.count }
+    var totalRequests: Int { lock.lock(); defer { lock.unlock() }; return requested }
+    func add(_ loader: ImageCacheTestURLProtocol) { lock.lock(); loaders.append(loader); requested += 1; lock.unlock() }
+    func finish(data: Data) { lock.lock(); let current = loaders; loaders.removeAll(); lock.unlock(); current.forEach { $0.finish(data: data) } }
+}
+
+private final class ImageCacheTestURLProtocol: URLProtocol, @unchecked Sendable {
+    static var handler: ((URLRequest, ImageCacheTestURLProtocol) -> Void)?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { if let handler = Self.handler { handler(request, self) } else { finish(data: Data()) } }
+    override func stopLoading() {}
+    func finish(data: Data) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private extension MediaFileDiskCache {
+    func performSynchronousTestWork(_ work: @Sendable () -> Void) {
+        work()
     }
 }

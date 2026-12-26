@@ -1,50 +1,21 @@
+import Combine
 import SwiftUI
-
-enum HomeFeedMediaPresentationPolicy {
-    static let visibleFollowingThumbnailCount = 2
-    static let visibleDiscoverThumbnailCount = 2
-
-    static func requiredThumbnailURLs(for feed: MobileFeedResponse) -> [URL] {
-        requiredThumbnailURLs(
-            myStoryURL: feed.myStory.cardThumbnailUrl,
-            followingURLs: feed.followingStories.map(\.cardThumbnailUrl),
-            discoverURLs: feed.discoverTiles.map { $0.thumbnailUrl ?? $0.imageUrl }
-        )
-    }
-
-    static func requiredThumbnailURLs(
-        myStoryURL: URL?,
-        followingURLs: [URL?],
-        discoverURLs: [URL?]
-    ) -> [URL] {
-        let candidates = [myStoryURL]
-            + Array(followingURLs.prefix(visibleFollowingThumbnailCount))
-            + Array(discoverURLs.prefix(visibleDiscoverThumbnailCount))
-        var seen = Set<URL>()
-        return candidates.compactMap { $0 }.filter { seen.insert($0).inserted }
-    }
-}
-
-enum FeedMediaCommitPolicy {
-    enum Decision: Equatable {
-        case commit
-        case deferUntilReady
-    }
-
-    static func decision(
-        hasPresentedFeed: Bool,
-        preparation: MediaImagePreparationResult
-    ) -> Decision {
-        if preparation.isComplete || !hasPresentedFeed {
-            return .commit
-        }
-        return .deferUntilReady
-    }
-}
 
 @MainActor
 final class FeedStore: ObservableObject {
-    @Published var feed: MobileFeedResponse?
+    @Published private var sourceFeed: MobileFeedResponse?
+    private var deletions: StoryDeletionStore?
+    private var deletionObservation: AnyCancellable?
+    var feed: MobileFeedResponse? {
+        get { sourceFeed.map { deletions?.filtering($0) ?? $0 } }
+        set { sourceFeed = newValue }
+    }
+
+    func observeDeletions(_ store: StoryDeletionStore) {
+        guard deletions !== store else { return }
+        deletions = store
+        deletionObservation = store.$revision.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
     @Published var isLoading = false
     @Published private(set) var isLoadingNextPage = false
     @Published var error: String?
@@ -53,11 +24,11 @@ final class FeedStore: ObservableObject {
     @Published private(set) var authenticationFailed = false
     private var storyStackPrefetchTask: Task<Void, Never>?
     private var lastNetworkLoadAt: Date?
+    private var feedSessionIdentity: String?
+    private weak var feedAPI: APIClient?
     private var uploadedStoryOverrides: [StoryUploadResponse] = []
     private let foregroundRefreshCooldown: TimeInterval = 45
-    private let deferredMediaPreparationTimeout: Duration = .seconds(20)
     private var loadGeneration = 0
-    private var deferredFeedCommitTask: Task<Void, Never>?
     private var activeRefreshTask: Task<Void, Never>?
     private var activeRefreshToken: UUID?
 
@@ -75,10 +46,18 @@ final class FeedStore: ObservableObject {
         showsLoading: Bool = true,
         useDiskCache: Bool = true
     ) async {
+        observeDeletions(api.storyDeletions)
+        let namespace = api.feedSessionIdentity
+        if let previous = feedSessionIdentity, previous != namespace {
+            sourceFeed = nil
+            uploadedStoryOverrides.removeAll()
+            lastNetworkLoadAt = nil
+            storyStackPrefetchTask?.cancel()
+        }
+        feedSessionIdentity = namespace
+        feedAPI = api
         loadGeneration &+= 1
         let generation = loadGeneration
-        deferredFeedCommitTask?.cancel()
-        deferredFeedCommitTask = nil
 
         if showsLoading, feed == nil {
             isLoading = true
@@ -86,7 +65,25 @@ final class FeedStore: ObservableObject {
         error = nil
         refreshError = nil
         authenticationFailed = false
-        let namespace = api.feedSessionIdentity
+        if useDiskCache, let snapshot = api.memoryCachedMobileFeed, snapshot.limit == 20 {
+            if feed == nil {
+                let candidate = feedApplyingUploadedStoryOverrides(to: snapshot.response)
+                commitFeedImmediately(candidate, source: "memory")
+                isLoading = false
+                mediaEngine.preheat(feed: candidate, priority: .visible)
+                restoreInitialStoryStacks(ids: storyStackPrefetchIds(from: candidate),
+                    api: api, mediaEngine: mediaEngine, refresh: false)
+            }
+            if snapshot.isFresh() {
+                if lastNetworkLoadAt != nil, lastNetworkLoadAt != snapshot.receivedAt {
+                    let candidate = feedApplyingUploadedStoryOverrides(to: snapshot.response)
+                    presentRefreshedFeed(candidate, source: "memory", generation: generation, mediaEngine: mediaEngine)
+                }
+                lastNetworkLoadAt = snapshot.receivedAt
+                reconcileCompactUploadOverrides(in: snapshot.response, generation: generation, api: api, mediaEngine: mediaEngine)
+                return
+            }
+        }
         // Disk IO and the network race independently. A late disk result must
         // never replace fresh data or cross an account/session transition.
         let restoreTask = Task { @MainActor [weak self] in
@@ -109,12 +106,12 @@ final class FeedStore: ObservableObject {
         defer { restoreTask.cancel() }
         let networkInterval = MediaPerformance.beginInterval("feed_load source=network")
         do {
-            let response = try await api.mobileFeed()
+            let response = try await api.mobileFeed(forceRefresh: !useDiskCache)
             guard isCurrentLoad(generation), api.feedSessionIdentity == namespace else {
                 return
             }
             restoreTask.cancel()
-            lastNetworkLoadAt = Date()
+            lastNetworkLoadAt = api.memoryCachedMobileFeed?.receivedAt ?? Date()
             let candidate = feedApplyingUploadedStoryOverrides(to: response)
             let responseStoryIds = storyStackPrefetchIds(from: candidate)
             mediaEngine.prepareInitialStoryStacks(
@@ -122,14 +119,9 @@ final class FeedStore: ObservableObject {
                 embeddedStacks: candidate.initialStoryStacks
             )
 
-            if feed == nil {
-                commitFeedImmediately(candidate, source: "network")
-                mediaEngine.preheat(feed: candidate, priority: .visible)
-            } else {
-                // Keep the old card and its overlays together while the new
-                // generation prepares. Refresh work never blocks first content.
-                scheduleDeferredFeedCommit(candidate, generation: generation, mediaEngine: mediaEngine)
-            }
+            // New metadata must not wait for unrelated thumbnails. Image views
+            // keep unchanged media and enforce their own image/overlay generation.
+            presentRefreshedFeed(candidate, source: "network", generation: generation, mediaEngine: mediaEngine)
             MediaPerformance.endInterval(networkInterval, event: "feed_load source=network")
             restoreInitialStoryStacks(
                 ids: storyStackPrefetchIds(from: candidate),
@@ -143,11 +135,16 @@ final class FeedStore: ObservableObject {
                 mediaEngine: mediaEngine,
                 refresh: true
             )
+            reconcileCompactUploadOverrides(in: response, generation: generation, api: api, mediaEngine: mediaEngine)
         } catch {
             guard isCurrentLoad(generation) else {
                 return
             }
             MediaPerformance.cancelInterval(networkInterval, reason: "failed")
+            if error.isCancellation {
+                isLoading = false
+                return
+            }
             if let statusCode = (error as? APIClientError)?.statusCode {
                 authenticationFailed = statusCode == 401 || statusCode == 403
             }
@@ -166,6 +163,11 @@ final class FeedStore: ObservableObject {
     }
 
     func refreshIfStale(api: APIClient, mediaEngine: MediaEngine) async {
+        if let snapshot = api.memoryCachedMobileFeed, snapshot.isFresh(),
+           lastNetworkLoadAt != snapshot.receivedAt {
+            await load(api: api, mediaEngine: mediaEngine, showsLoading: false)
+            return
+        }
         guard shouldRefreshAfterForeground else {
             if let feed {
                 restoreInitialStoryStacks(
@@ -211,7 +213,7 @@ final class FeedStore: ObservableObject {
 
     func loadNextPage(api: APIClient, mediaEngine: MediaEngine) async {
         guard !isLoadingNextPage,
-              let current = feed,
+              let current = sourceFeed,
               let cursor = current.nextCursor,
               !cursor.isEmpty else {
             return
@@ -226,7 +228,7 @@ final class FeedStore: ObservableObject {
         do {
             let page = try await api.mobileFeedPage(cursor: cursor)
             guard isCurrentLoad(generation), api.feedSessionIdentity == namespace,
-                  let current = feed, current.nextCursor == cursor else { return }
+                  let current = sourceFeed, current.nextCursor == cursor else { return }
             let existingStories = current.followingTimelineStories ?? current.followingStories
             let existingHandles = Set(existingStories.map(\.handle))
             let appendedStories = page.followingTimelineStories.filter { !existingHandles.contains($0.handle) }
@@ -242,7 +244,8 @@ final class FeedStore: ObservableObject {
                 discoverTiles: current.discoverTiles,
                 initialStoryStacks: current.initialStoryStacks,
                 suggestedAccounts: current.suggestedAccounts,
-                myStory: current.myStory
+                myStory: current.myStory,
+                initialPlaybackDescriptors: current.initialPlaybackDescriptors
             )
             appendedStories.forEach { story in
                 mediaEngine.prefetchStoryStacks(
@@ -266,7 +269,7 @@ final class FeedStore: ObservableObject {
 
     func registerUploadedStory(_ response: StoryUploadResponse) {
         saveUploadedStoryOverride(response)
-        guard let current = feed else {
+        guard let current = sourceFeed else {
             return
         }
 
@@ -297,73 +300,48 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    private func prepareForPresentation(
-        _ candidate: MobileFeedResponse,
-        source: String,
-        timeout: Duration
-    ) async -> MediaImagePreparationResult {
-        let urls = HomeFeedMediaPresentationPolicy.requiredThumbnailURLs(for: candidate)
-        let interval = MediaPerformance.beginInterval("feed_media_preparation source=\(source)")
-        let result = await MediaImageCache.shared.prepareForPresentation(urls, timeout: timeout)
-        MediaPerformance.endInterval(
-            interval,
-            event: "feed_media_preparation source=\(source) ready=\(result.readyCount) requested=\(result.requestedCount) timed_out=\(result.timedOut)"
-        )
-        return result
+    private func reconcileCompactUploadOverrides(
+        in response: MobileFeedResponse, generation: Int, api: APIClient, mediaEngine: MediaEngine
+    ) {
+        guard response.myStory.hasMoreItems == true, !uploadedStoryOverrides.isEmpty else { return }
+        // The compact preview cannot confirm older uploaded IDs. Reuse normal
+        // own-stack prefetch after presentation instead of treating absence as
+        // deletion, or retaining an older override as the latest story forever.
+        let namespace = api.feedSessionIdentity
+        api.prefetchStoryStacks(ids: ["my-story"], refresh: true, limit: 1, required: true) { [weak self, weak api] stack in
+            guard let self, let api, isCurrentLoad(generation), api.feedSessionIdentity == namespace else { return }
+            let ready = Set(stack.story.items.filter { !$0.isProcessingVideo }.map(\.id))
+            let previousCount = uploadedStoryOverrides.count
+            uploadedStoryOverrides.removeAll { ready.contains($0.storyId) }
+            guard uploadedStoryOverrides.count != previousCount else { return }
+            presentRefreshedFeed(feedApplyingUploadedStoryOverrides(to: response), source: "upload_reconciled",
+                generation: generation, mediaEngine: mediaEngine)
+        }
     }
 
     private func commitFeedImmediately(_ candidate: MobileFeedResponse, source: String) {
+        let isInitialCommit = feed == nil
         withTransaction(Transaction(animation: nil)) { feed = candidate }
-        MediaPerformance.mark("feed_media_commit source=\(source) initial=true")
+        MediaPerformance.mark("feed_media_commit source=\(source) initial=\(isInitialCommit)")
     }
 
-    private func commitFeed(
+    private func presentRefreshedFeed(
         _ candidate: MobileFeedResponse,
         source: String,
-        preparation: MediaImagePreparationResult
-    ) {
-        let isInitialCommit = feed == nil
-        withTransaction(Transaction(animation: nil)) {
-            feed = candidate
-        }
-        MediaPerformance.mark(
-            "feed_media_commit source=\(source) initial=\(isInitialCommit) ready=\(preparation.readyCount) requested=\(preparation.requestedCount)"
-        )
-    }
-
-    private func scheduleDeferredFeedCommit(
-        _ candidate: MobileFeedResponse,
         generation: Int,
         mediaEngine: MediaEngine
     ) {
-        deferredFeedCommitTask?.cancel()
-        deferredFeedCommitTask = Task { @MainActor [weak self, mediaEngine] in
-            guard let self else {
-                return
-            }
-
-            let preparation = await prepareForPresentation(
-                candidate,
-                source: "network_deferred",
-                timeout: deferredMediaPreparationTimeout
-            )
-            guard !Task.isCancelled, isCurrentLoad(generation), preparation.isComplete else {
-                return
-            }
-
-            let resolvedCandidate = feedApplyingUploadedStoryOverrides(to: candidate)
-            commitFeed(resolvedCandidate, source: "network_deferred", preparation: preparation)
-            mediaEngine.preheat(feed: resolvedCandidate, priority: .visible)
-            deferredFeedCommitTask = nil
-        }
+        guard isCurrentLoad(generation) else { return }
+        // Callers resolve server data and upload overrides once. Reapplying to
+        // a locally augmented candidate would mistake its override for server
+        // confirmation before the compact own-stack reconciliation completes.
+        commitFeedImmediately(candidate, source: source)
+        mediaEngine.preheat(feed: deletions?.filtering(candidate) ?? candidate, priority: .visible)
     }
 
     private func isCurrentLoad(_ generation: Int) -> Bool {
         !Task.isCancelled && loadGeneration == generation
-    }
-
-    func markUploadedStoryLive(_ storyId: String) {
-        uploadedStoryOverrides.removeAll { $0.storyId == storyId }
+            && (feedSessionIdentity == nil || feedAPI?.feedSessionIdentity == feedSessionIdentity)
     }
 
     private func feedWithUploadedStory(_ response: StoryUploadResponse, in current: MobileFeedResponse) -> MobileFeedResponse {
@@ -403,7 +381,9 @@ final class FeedStore: ObservableObject {
             latestAssetKind: response.asset.assetKind,
             latestTextOverlays: response.textOverlays ?? [],
             expiresSoonLabel: current.myStory.expiresSoonLabel,
-            items: myStoryItems
+            items: myStoryItems,
+            hasMoreItems: current.myStory.hasMoreItems,
+            latestUploadedAt: current.myStory.latestUploadedAt
         )
 
         return MobileFeedResponse(
@@ -416,7 +396,8 @@ final class FeedStore: ObservableObject {
             discoverTiles: current.discoverTiles,
             initialStoryStacks: current.initialStoryStacks,
             suggestedAccounts: current.suggestedAccounts,
-            myStory: myStory
+            myStory: myStory,
+            initialPlaybackDescriptors: current.initialPlaybackDescriptors
         )
     }
 
@@ -490,7 +471,7 @@ final class FeedStore: ObservableObject {
     func removeDeletedStory(_ storyId: String) {
         uploadedStoryOverrides.removeAll { $0.storyId == storyId }
 
-        guard let current = feed else {
+        guard let current = sourceFeed else {
             return
         }
 
@@ -502,21 +483,7 @@ final class FeedStore: ObservableObject {
         let initialStoryStacks = current.initialStoryStacks?.filter { key, response in
             key != storyId && !response.story.items.contains { $0.id == storyId }
         }
-        let myStoryItems = current.myStory.items.filter { $0.id != storyId }
-        let myStoryWasDeleted = myStoryItems.count != current.myStory.items.count
-        let latestMyStoryItem = myStoryItems.last
-        let myStory = myStoryWasDeleted
-            ? MyStorySummary(
-                owner: current.myStory.owner,
-                hasActiveStory: !myStoryItems.isEmpty,
-                liveCount: myStoryItems.count,
-                latestThumbnailUrl: latestMyStoryItem?.cardThumbnailUrl,
-                latestAssetKind: latestMyStoryItem?.assetKind,
-                latestTextOverlays: latestMyStoryItem?.textOverlays ?? [],
-                expiresSoonLabel: myStoryItems.isEmpty ? nil : current.myStory.expiresSoonLabel,
-                items: myStoryItems
-            )
-            : current.myStory
+        let myStory = current.myStory.removingStories(ids: [storyId])
 
         feed = MobileFeedResponse(
             ok: current.ok,
@@ -528,7 +495,8 @@ final class FeedStore: ObservableObject {
             discoverTiles: discoverTiles,
             initialStoryStacks: initialStoryStacks,
             suggestedAccounts: current.suggestedAccounts,
-            myStory: myStory
+            myStory: myStory,
+            initialPlaybackDescriptors: current.initialPlaybackDescriptors?.filter { $0.stackId != storyId && $0.item.id != storyId }
         )
     }
 }
@@ -545,23 +513,25 @@ struct HomeView: View {
     @StateObject private var refreshController = TabRefreshController()
     @ObservedObject private var resourceMonitor = UBEYEResourceMonitor.shared
     var uploadedStoryRegistrations: [StoryUploadResponse] = []
+    var onCreateStory: () -> Void = {}
     var onSearchTap: () -> Void = {}
     var onDiscoverTap: () -> Void = {}
     var onPendingUploadRetried: (StoryUploadResponse) -> Void = { _ in }
     @StateObject private var store = FeedStore()
+    @EnvironmentObject private var deletions: StoryDeletionStore
+    @AppStorage("ubeye.home.hideFloatingAsk") private var askHidden = false
+    @State private var showingAsk = false
     @State private var selectedStory: StoryRoute?
     @State private var selectedDiscoverCreator: DiscoverCreator?
     @State private var selectedFailedUpload: PendingStoryUpload?
     @State private var navigationPath = NavigationPath()
-    @State private var followingPrefetchTracker = DirectionalPrefetchTracker()
-    @State private var discoverPrefetchTracker = DirectionalPrefetchTracker()
     @SceneStorage("ubeye.home-scroll-anchor") private var homeScrollAnchor: String?
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 10) {
                     header
                         .id("home-feed-top")
 
@@ -590,6 +560,14 @@ struct HomeView: View {
                 .padding(.bottom, 104)
                 .scrollTargetLayout()
             }
+            .storyViewportPreheating(enabled: isTabActive && scenePhase == .active && selectedStory == nil,
+                candidates: viewportCandidates) { owner, candidates, direction, velocity in
+                mediaEngine.updatePredictiveStoryIntent(owner: owner, ids: candidates.map(\.storyId),
+                    imageURLs: candidates.compactMap(\.imageURL), api: api,
+                    direction: direction >= 0 ? .forward : .backward, velocityItemsPerSecond: velocity)
+            } onDeactivate: { owner in
+                mediaEngine.releasePredictiveStoryIntent(owner: owner)
+            }
             .scrollPosition(id: $homeScrollAnchor, anchor: .top)
             .refreshable {
                 await store.refresh(api: api, mediaEngine: mediaEngine)
@@ -597,6 +575,12 @@ struct HomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
             .ubeyeScreen()
+            .overlay(alignment: .bottom) {
+                if showsFloatingAsk {
+                    floatingAsk.transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .sheet(isPresented: $showingAsk) { AskPicker() }
             .onChange(of: pendingUploadFailureKey, initial: true) { _, failureKey in
                 guard failureKey != nil,
                       let upload = pendingStoryUploads.latestVisibleUpload,
@@ -625,6 +609,9 @@ struct HomeView: View {
                 api.invalidateStoryStacks()
                 refreshController.request()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .storyAvailabilityDidChange)) { _ in
+                refreshController.request()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .storyUploadDidRegister)) { notification in
                 guard let response = notification.object as? StoryUploadResponse else {
                     return
@@ -635,11 +622,9 @@ struct HomeView: View {
                     refreshController.request()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .storyUploadDidComplete)) { notification in
-                if let storyId = notification.object as? String {
-                    store.markUploadedStoryLive(storyId)
-                }
-
+            .onReceive(NotificationCenter.default.publisher(for: .storyUploadDidComplete)) { _ in
+                // Readiness can arrive before the feed catches up. Keep the
+                // upload override until a feed response contains that story.
                 api.invalidateStoryStacks(ids: ["my-story"])
                 refreshController.request()
             }
@@ -700,6 +685,13 @@ struct HomeView: View {
         uploadedStoryRegistrations.map(\.storyId).joined(separator: ",")
     }
 
+    private var preservesUploadThumbnail: Bool {
+        switch storyUploadNotice.state {
+        case .posting, .processing, .delayed, .posted: true
+        default: false
+        }
+    }
+
     private var pendingUploadFailureKey: String? {
         guard let upload = pendingStoryUploads.latestVisibleUpload,
               upload.isFailed else {
@@ -716,31 +708,93 @@ struct HomeView: View {
     }
 
     private var header: some View {
-        ZStack {
-            Text("Stories")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(Color.ubeyeInk)
-                .frame(maxWidth: .infinity)
-
-            HStack(spacing: 12) {
-                UBEYEWordmark(compact: true)
-
-                Spacer()
-
-                Button(action: onSearchTap) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .foregroundStyle(Color.ubeyeInk)
-                        .background(Color.ubeyeSubtle, in: Circle())
+        HStack(spacing: 8) {
+            UBEYEWordmark(compact: true)
+                .accessibilityHidden(true)
+            Text("UBEYE")
+                .font(UBEYETypography.title)
+                .tracking(1.2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if askHidden {
+                Button {
+                    setAskHidden(false)
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 21))
+                        .foregroundStyle(Color.ubeyeRed)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Search creators")
-
-                TopAvatarSpacer()
+                .accessibilityLabel("Show floating Ask bar")
             }
+            CircleIconButton(systemImage: "magnifyingglass", action: onSearchTap)
+                .accessibilityLabel("Search users")
+            TopAvatarSpacer()
         }
-        .padding(.bottom, 2)
+    }
+
+    private func setAskHidden(_ hidden: Bool) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            askHidden = hidden
+        }
+    }
+
+    // Upload actions and time-sensitive Undo share the same space above the tab bar.
+    private var showsFloatingAsk: Bool {
+        !askHidden && storyUploadNotice.state == nil &&
+        pendingStoryUploads.latestVisibleUpload == nil && pendingStoryUploads.latestBatchSummary == nil &&
+        deletions.undoableEntry == nil && deletions.failedEntry == nil
+    }
+
+    private var floatingAsk: some View {
+        HStack(spacing: 0) {
+            Button { showingAsk = true } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.title2)
+                        .foregroundStyle(Color.ubeyeRed)
+                    ViewThatFits(in: .horizontal) {
+                        Text("Ask \(Text("@someone").foregroundStyle(Color.ubeyeRed)) \(Text("anything…").foregroundStyle(Color.ubeyeMuted))")
+                            .fixedSize()
+                        Text("Ask \(Text("@someone").foregroundStyle(Color.ubeyeRed))")
+                            .fixedSize()
+                        Text("Ask")
+                    }
+                    .font(UBEYETypography.body)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 8)
+                .padding(.vertical, 8)
+                .frame(minHeight: 52)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Ask someone anything")
+            .accessibilityHint("Choose a handle or manage your own.")
+
+            Button { setAskHidden(true) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(Color.ubeyeMuted)
+                    .frame(width: 28, height: 28)
+                    .background(Color.ubeyeSubtle, in: Circle())
+                    .frame(width: 48, height: 52)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Hide floating Ask bar")
+            .accessibilityHint("Use the sparkles button at the top of Home to bring it back.")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.ubeyeInk)
+        .background(Color.ubeyePanel, in: Capsule())
+        .overlay { Capsule().strokeBorder(Color.ubeyeBorder, lineWidth: 0.5).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(0.13), radius: 12, y: 4)
+        .padding(.horizontal, UBEYEMetrics.screenInset)
+        .padding(.bottom, UBEYEMetrics.bottomBarHeight + 12)
     }
 
     private func followingStoriesSection(_ feed: MobileFeedResponse) -> some View {
@@ -753,10 +807,11 @@ struct HomeView: View {
             .buttonStyle(.plain)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     MyStoryHomeCard(
                         myStory: feed.myStory,
                         pendingUpload: pendingStoryUploads.latestVisibleUpload,
+                        preservesUploadThumbnail: preservesUploadThumbnail,
                         onPress: {
                             guard feed.myStory.hasActiveStory else {
                                 return
@@ -779,8 +834,11 @@ struct HomeView: View {
                                 mediaEngine: mediaEngine
                             )
                             selectedStory = StoryRoute(id: "my-story", source: .ownStory)
+                        } else if pendingStoryUploads.latestVisibleUpload == nil {
+                            onCreateStory()
                         }
                     }
+                    .storyViewportCandidate("home-own")
 
                     ForEach(feed.followingStories) { story in
                         StoryThumb(
@@ -802,14 +860,12 @@ struct HomeView: View {
                             )
                             selectedStory = StoryRoute(id: story.id, source: .homeFollowing)
                         }
-                        .onAppear {
-                            StoryDeliveryMeasurements.shared.observe(storyID: story.id, phase: "feed_visible")
-                            prefetchFollowingStory(story, in: feed)
-                        }
+                        .storyViewportCandidate("home-following:" + story.id)
                     }
                 }
                 .padding(.trailing, UBEYEMetrics.screenInset)
             }
+            .frame(height: HomeStoryCardMetrics.height)
 
             if feed.followingStories.isEmpty && feed.followingProfiles.isEmpty {
                 Text("Follow people you want in your story feed.")
@@ -844,7 +900,7 @@ struct HomeView: View {
             Button(action: onDiscoverTap) {
                 SectionHeader(title: "Discover", actionTitle: nil, showsChevron: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
             .buttonStyle(.plain)
             .accessibilityLabel("Open Discover")
@@ -853,7 +909,6 @@ struct HomeView: View {
             if !feed.discoverTiles.isEmpty {
                 DiscoverGrid(
                     tiles: feed.discoverTiles,
-                    onAppear: prefetchDiscoverTile,
                     onPress: prewarmDiscoverTile,
                     onTap: openDiscoverTile
                 )
@@ -862,53 +917,15 @@ struct HomeView: View {
         }
     }
 
-    private func prefetchDiscoverTile(_ tile: DiscoverTile) {
-        guard isTabActive, scenePhase == .active else { return }
-        guard let feed = store.feed,
-              let visibleIndex = feed.discoverTiles.firstIndex(where: { $0.id == tile.id }) else {
-            return
+    private var viewportCandidates: [StoryViewportCandidate] {
+        guard let feed = store.feed else { return [] }
+        return feed.followingStories.map {
+            StoryViewportCandidate(key: "home-following:" + $0.id, storyId: $0.id, group: "following",
+                imageURL: $0.playbackPlaceholderUrl ?? $0.playbackThumbnailUrl)
+        } + feed.discoverTiles.map {
+            StoryViewportCandidate(key: "discover:" + $0.id, storyId: $0.activeStoryId ?? $0.id,
+                group: "discover", imageURL: $0.cardThumbnailUrl)
         }
-        let intent = discoverPrefetchTracker.record(
-            visibleIndex: visibleIndex,
-            itemCount: feed.discoverTiles.count,
-            mode: resourceMonitor.mode
-        )
-        let ids = intent.indices.map { index in
-            let candidate = feed.discoverTiles[index]
-            return candidate.activeStoryId ?? candidate.id
-        }
-        mediaEngine.updatePredictiveStoryIntent(
-            ids: ids,
-            api: api,
-            direction: intent.direction,
-            velocityItemsPerSecond: intent.velocityItemsPerSecond
-        )
-        let imageURLs = intent.indices.compactMap { index in
-            feed.discoverTiles[index].thumbnailUrl ?? feed.discoverTiles[index].imageUrl
-        }
-        MediaImageCache.shared.updatePredictivePreheat(imageURLs)
-    }
-
-    private func prefetchFollowingStory(_ story: StoryCard, in feed: MobileFeedResponse) {
-        guard isTabActive, scenePhase == .active else { return }
-        guard let visibleIndex = feed.followingStories.firstIndex(where: { $0.id == story.id }) else {
-            return
-        }
-        let intent = followingPrefetchTracker.record(
-            visibleIndex: visibleIndex,
-            itemCount: feed.followingStories.count,
-            mode: resourceMonitor.mode
-        )
-        let stories = intent.indices.map { feed.followingStories[$0] }
-        mediaEngine.updatePredictiveStoryIntent(
-            ids: stories.map(\.id),
-            api: api,
-            direction: intent.direction,
-            velocityItemsPerSecond: intent.velocityItemsPerSecond
-        )
-        MediaImageCache.shared.updatePredictivePreheat(
-            stories.compactMap { $0.playbackPlaceholderUrl ?? $0.playbackThumbnailUrl }
-        )
     }
 
     private func openDiscoverTile(_ tile: DiscoverTile) {
@@ -1040,49 +1057,134 @@ struct SectionHeader: View {
     var body: some View {
         HStack {
             Text(title)
-                .font(.system(size: 18, weight: .bold))
+                .font(UBEYETypography.body)
                 .foregroundStyle(Color.ubeyeInk)
+                .accessibilityAddTraits(.isHeader)
             if showsChevron {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color.ubeyeMuted.opacity(0.45))
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(Color.ubeyeMuted)
             }
             Spacer()
             if let actionTitle {
                 Text(actionTitle)
-                    .font(.caption.weight(.bold))
+                    .font(UBEYETypography.smallButton)
                     .foregroundStyle(Color.ubeyeRed)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
         .padding(.top, 4)
     }
 }
 
+// Keep the image and its overlays together while the local upload URL changes
+// to a server thumbnail that may still be processing.
+@MainActor
+final class MyStoryThumbnailLoader: ObservableObject {
+    struct Request: Hashable {
+        let ownerID: String
+        let url: URL?
+        let overlays: [StoryTextOverlay]?
+        let hasContent: Bool
+        let processingStatus: String?
+    }
+
+    struct Presentation {
+        let request: Request
+        let image: UIImage
+    }
+
+    @Published private(set) var displayed: Presentation?
+    private var requested: Request?
+    private var loader = StableImageLoader()
+    private let imageRequest = MediaImageRequest()
+    private var generation = 0
+
+    func updatePurpose(_ purpose: MediaImageRequestPurpose) {
+        imageRequest.updatePurpose(purpose)
+    }
+
+    func presentation(for request: Request) -> Presentation? {
+        guard request.hasContent, displayed?.request.ownerID == request.ownerID else { return nil }
+        return displayed
+    }
+
+    func load(
+        _ request: Request,
+        retryDelays: [Duration] = [.milliseconds(450), .seconds(1), .seconds(2)],
+        imageLoader: (@MainActor (URL) async -> UIImage?)? = nil
+    ) async {
+        generation &+= 1
+        let currentGeneration = generation
+        if requested?.ownerID != request.ownerID || !request.hasContent {
+            displayed = nil
+            loader = StableImageLoader()
+        }
+        requested = request
+        // An empty feed can arrive between removing the pending upload and
+        // registering its server story. Preserve the preview across that gap.
+        guard request.hasContent, let url = request.url else { return }
+        let currentLoader = loader
+        let loadImage = imageLoader ?? { [imageRequest] url in
+            await MediaImageCache.shared.loadImage(for: url, request: imageRequest)
+        }
+        await currentLoader.load(url: url, retryDelays: retryDelays, imageLoader: loadImage)
+        guard !Task.isCancelled, generation == currentGeneration,
+              let image = currentLoader.image(for: url) else { return }
+        displayed = Presentation(request: request, image: image)
+    }
+}
+
 struct MyStoryHomeCard: View {
+    @EnvironmentObject private var mediaEngine: MediaEngine
+    @Environment(\.storyViewportImagePurposes) private var imagePurposes
+
+    private var imagePurpose: MediaImageRequestPurpose {
+        imagePurposes.map { $0["home-own"] ?? .deferred } ?? .visible
+    }
     let myStory: MyStorySummary
     var pendingUpload: PendingStoryUpload?
+    var preservesUploadThumbnail = false
     var onPress: () -> Void = {}
     let action: () -> Void
+    @StateObject private var thumbnailLoader = MyStoryThumbnailLoader()
+
+    private var thumbnailRequest: MyStoryThumbnailLoader.Request {
+        .init(ownerID: myStory.owner.id, url: myStory.cardThumbnailUrl,
+              overlays: myStory.cardTextOverlays,
+              hasContent: myStory.hasActiveStory || pendingUpload != nil || preservesUploadThumbnail,
+              processingStatus: myStory.items.last?.processingStatus)
+    }
 
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: myStory.cardThumbnailUrl) { image in
-                    ZStack(alignment: .bottomLeading) {
-                        StoryCardThumbnailImage(image: image)
-                        LinearGradient(
-                            colors: [.clear, .black.opacity(0.72)],
-                            startPoint: .center,
-                            endPoint: .bottom
-                        )
-                        if let overlays = myStory.cardTextOverlays, !overlays.isEmpty {
-                            StoryThumbnailOverlayView(overlays: overlays, fontSize: 6, horizontalPadding: 3.5, verticalPadding: 2)
-                                .frame(width: HomeStoryCardMetrics.width, height: HomeStoryCardMetrics.height)
+                Group {
+                    if let thumbnail = thumbnailLoader.presentation(for: thumbnailRequest) {
+                        ZStack(alignment: .bottomLeading) {
+                            StoryCardThumbnailImage(image: Image(uiImage: thumbnail.image))
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.72)],
+                                startPoint: .center,
+                                endPoint: .bottom
+                            )
+                            if let overlays = thumbnail.request.overlays, !overlays.isEmpty {
+                                StoryThumbnailOverlayView(overlays: overlays, fontSize: 6, horizontalPadding: 3.5, verticalPadding: 2)
+                                    .frame(width: HomeStoryCardMetrics.width, height: HomeStoryCardMetrics.height)
+                            }
+                        }
+                    } else if thumbnailRequest.hasContent {
+                        StoryCardPlaceholder()
+                    } else {
+                        ZStack {
+                            Color.ubeyeBorder.opacity(0.25)
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 30, weight: .medium))
+                                .foregroundStyle(Color.ubeyeRed)
+                                .offset(y: -12)
                         }
                     }
-                } placeholder: {
-                    MyStoryCardSkeleton()
                 }
                 .frame(width: HomeStoryCardMetrics.width, height: HomeStoryCardMetrics.height)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1100,26 +1202,35 @@ struct MyStoryHomeCard: View {
                 }
 
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(Color.ubeyeRed)
-                        .frame(width: 8, height: 8)
-                    Text("My Story")
-                        .font(.system(size: 14, weight: .semibold, design: .default))
-                        .lineLimit(1)
+                    if thumbnailRequest.hasContent {
+                        Circle()
+                            .fill(Color.ubeyeRed)
+                            .frame(width: 8, height: 8)
+                    }
+                    Text(thumbnailRequest.hasContent ? "My Story" : "Add story")
+                        .font(UBEYETypography.button)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.65)
                 }
-                .foregroundStyle(.white)
-                .padding(12)
+                .foregroundStyle(thumbnailRequest.hasContent ? Color.white : Color.ubeyeInk)
+                .padding(8)
             }
             .frame(width: HomeStoryCardMetrics.width, height: HomeStoryCardMetrics.height)
             .ubeyeMediaCardChrome()
         }
         .buttonStyle(.plain)
-        .storyPressPrewarm(onPress)
+        .task(id: thumbnailRequest) {
+            thumbnailLoader.updatePurpose(imagePurpose)
+            await thumbnailLoader.load(thumbnailRequest)
+        }
+        .onChange(of: imagePurpose) { _, purpose in thumbnailLoader.updatePurpose(purpose) }
+        .storyPressPrewarm(onPress, onCancel: { mediaEngine.cancelTouchedStoryPreparation() })
         .accessibilityLabel(cardAccessibilityLabel)
         .accessibilityHint(
             myStory.hasActiveStory
                 ? "Opens your story playback."
-                : "No active story to play."
+                : "Create a new story."
         )
     }
 
@@ -1137,20 +1248,20 @@ struct MyStoryHomeCard: View {
         if myStory.items.last?.isProcessingVideo == true {
             return "My Story, video processing"
         }
-        return myStory.hasActiveStory ? "Play My Story" : "My Story"
+        return myStory.hasActiveStory ? "Play My Story" : "Add story"
     }
 
     private var failedUploadBadge: some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 13, weight: .bold))
+                .font(.system(size: 13, weight: .medium))
             Text("Upload failed")
-                .font(.system(size: 10, weight: .black))
+                .font(UBEYETypography.caption)
                 .lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 7)
-        .frame(height: 28)
+        .frame(minHeight: 28)
         .background(.black.opacity(0.54), in: Capsule())
         .overlay(
             Capsule()
@@ -1160,14 +1271,19 @@ struct MyStoryHomeCard: View {
 
 }
 
-private struct MyStoryCardSkeleton: View {
+struct StoryCardPlaceholder: View {
     var body: some View {
         UBEYESkeletonBlock()
+            .overlay {
+                LinearGradient(colors: [.clear, .black.opacity(0.74)], startPoint: .center, endPoint: .bottom)
+            }
             .accessibilityHidden(true)
     }
 }
 
 struct StoryThumb: View {
+    @EnvironmentObject private var mediaEngine: MediaEngine
+    @Environment(\.storyViewportImagePurposes) private var imagePurposes
     let story: StoryCard
     var onPress: () -> Void = {}
     let action: () -> Void
@@ -1175,7 +1291,8 @@ struct StoryThumb: View {
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: story.cardThumbnailUrl) { image in
+                CachedAsyncImage(url: story.cardThumbnailUrl,
+                    requestPurpose: imagePurposes.map { $0["home-following:" + story.id] ?? .deferred } ?? .visible) { image in
                     ZStack(alignment: .bottomLeading) {
                         StoryCardThumbnailImage(image: image)
                         LinearGradient(
@@ -1189,16 +1306,18 @@ struct StoryThumb: View {
                         }
                     }
                 } placeholder: {
-                    Color.ubeyeSubtle
+                    StoryCardPlaceholder()
                 }
                 .frame(width: HomeStoryCardMetrics.width, height: HomeStoryCardMetrics.height)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                Text(story.creator)
-                    .font(.system(size: 14, weight: .semibold, design: .default))
+                Text(story.handle.isEmpty ? story.creator : story.handle)
+                    .font(UBEYETypography.button)
                     .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .padding(12)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                    .padding(8)
                     .frame(
                         width: HomeStoryCardMetrics.width,
                         height: HomeStoryCardMetrics.height,
@@ -1210,7 +1329,7 @@ struct StoryThumb: View {
             .ubeyeMediaCardChrome()
         }
         .buttonStyle(.plain)
-        .storyPressPrewarm(onPress)
+        .storyPressPrewarm(onPress, onCancel: { mediaEngine.cancelTouchedStoryPreparation() })
         .accessibilityLabel("\(story.creator)'s story")
     }
 }
@@ -1230,6 +1349,8 @@ struct StoryCardThumbnailImage: View {
 }
 
 struct DiscoverGrid: View {
+    @EnvironmentObject private var mediaEngine: MediaEngine
+    @Environment(\.storyViewportImagePurposes) private var imagePurposes
     let tiles: [DiscoverTile]
     var onAppear: (DiscoverTile) -> Void = { _ in }
     var onPress: (DiscoverTile) -> Void = { _ in }
@@ -1247,7 +1368,8 @@ struct DiscoverGrid: View {
                     onTap(tile)
                 } label: {
                     ZStack(alignment: .bottomLeading) {
-                        CachedAsyncImage(url: tile.thumbnailUrl ?? tile.imageUrl) { image in
+                        CachedAsyncImage(url: tile.cardThumbnailUrl,
+                            requestPurpose: imagePurposes.map { $0["discover:" + tile.id] ?? .deferred } ?? .visible) { image in
                             image.resizable().scaledToFill()
                         } placeholder: {
                             DiscoverCardSkeleton()
@@ -1264,7 +1386,7 @@ struct DiscoverGrid: View {
 
                         VStack(alignment: .leading, spacing: 0) {
                             Text(tile.title)
-                                .font(.system(size: 18, weight: .bold))
+                                .font(UBEYETypography.rowTitle)
                                 .lineLimit(3)
                         }
                         .padding(12)
@@ -1274,10 +1396,9 @@ struct DiscoverGrid: View {
                     .ubeyeMediaCardChrome()
                 }
                 .buttonStyle(.plain)
-                .storyPressPrewarm {
-                    onPress(tile)
-                }
+                .storyPressPrewarm({ onPress(tile) }, onCancel: { mediaEngine.cancelTouchedStoryPreparation() })
                 .id(tile.id)
+                .storyViewportCandidate("discover:" + tile.id)
                 .onAppear {
                     onAppear(tile)
                 }
@@ -1312,14 +1433,14 @@ struct SuggestedAccountCard: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(account.name)
-                    .font(.headline)
+                    .font(UBEYETypography.rowTitle)
                     .lineLimit(1)
                 Text("@\(account.handle) - \(account.reason)")
-                    .font(.caption)
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                     .lineLimit(1)
                 Text(account.monetization)
-                    .font(.caption2.weight(.bold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeRed)
                     .lineLimit(1)
             }
@@ -1329,7 +1450,13 @@ struct SuggestedAccountCard: View {
             UBEYEPill(title: account.storyStreak, systemImage: "flame.fill", tint: .ubeyeRed)
         }
         .padding(12)
-        .ubeyeCard()
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
+                .padding(.leading, 72)
+                .accessibilityHidden(true)
+        }
     }
 }
 

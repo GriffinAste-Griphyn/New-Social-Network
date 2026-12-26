@@ -162,3 +162,50 @@ final class AspectFitPlayerView: UIView {
         playerLayer.videoGravity = .resizeAspect
     }
 }
+
+/// Prime the same layer later transferred to the viewer. Never advance media or
+/// create another player/window. Failure to obtain a frame retains ordinary preroll.
+@MainActor
+enum StoryFirstFramePreparation {
+    static func prepare(surface: AspectFitPlayerView, player: AVPlayer,
+                        timeout: Duration = .milliseconds(350)) async -> Bool {
+        func ready() -> Bool {
+            let seconds = player.currentTime().seconds
+            return surface.player === player && surface.playerLayer.isReadyForDisplay &&
+                seconds.isFinite && abs(seconds) <= 0.05
+        }
+        if ready() { return true }
+        guard !Task.isCancelled, player.currentItem?.status == .readyToPlay,
+              UIApplication.shared.applicationState == .active,
+              surface.superview == nil,
+              let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .filter({ $0.activationState == .foregroundActive })
+                .flatMap(\.windows).first(where: \.isKeyWindow) else { return false }
+        let originalFrame = surface.frame
+        let host = UIView(frame: CGRect(x: -max(window.bounds.width, 390) - 1, y: 0,
+                                        width: max(window.bounds.width, 390), height: max(window.bounds.height, 844)))
+        host.isUserInteractionEnabled = false
+        host.accessibilityElementsHidden = true
+        window.insertSubview(host, at: 0)
+        surface.frame = host.bounds
+        host.addSubview(surface)
+        host.layoutIfNeeded()
+        CATransaction.flush()
+        defer {
+            // Checkout may transfer the surface while this task is suspended.
+            // Cleanup owns only the temporary host, never its new viewer parent.
+            if surface.superview === host {
+                surface.removeFromSuperview()
+                surface.frame = originalFrame
+            }
+            host.removeFromSuperview()
+        }
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if ready() { return true }
+            if player.currentItem?.status == .failed { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return !Task.isCancelled && ready()
+    }
+}

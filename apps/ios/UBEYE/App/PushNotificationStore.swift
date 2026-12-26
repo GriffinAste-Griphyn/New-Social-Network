@@ -93,6 +93,7 @@ final class PushNotificationStore: ObservableObject {
             return .noData
         }
 
+        api.invalidateMobileFeedCache()
         do {
             async let stack: StoryStackResponse = api.storyStack(storyId: storyId, refresh: true)
             async let feed: MobileFeedResponse = api.mobileFeed(limit: 20)

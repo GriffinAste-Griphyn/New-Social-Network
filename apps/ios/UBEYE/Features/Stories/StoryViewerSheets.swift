@@ -3,6 +3,38 @@ import CryptoKit
 import SwiftUI
 import UIKit
 
+struct StoryViewerUnavailableState: View {
+    let message: String
+    let retry: (() -> Void)?
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(Color.ubeyeRed)
+            Text("Story unavailable")
+                .font(UBEYETypography.rowTitle)
+            Text(message)
+                .font(UBEYETypography.secondary)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(Color.ubeyeMuted)
+            PrimaryButton(title: "Back to stories", action: close)
+                .accessibilityIdentifier("story-unavailable-close")
+            if let retry {
+                Button("Try again", action: retry)
+                    .font(UBEYETypography.button)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("story-unavailable-retry")
+            }
+        }
+        .foregroundStyle(Color.ubeyeInk)
+        .padding(24)
+        .frame(maxWidth: 440)
+        .ubeyeCard()
+    }
+}
+
 struct StoryViewerLoadingPlaceholder: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -107,9 +139,9 @@ struct StoryViewersBottomSheet: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Viewers")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(UBEYETypography.title)
                     Text(storyViewerSummary(totalViewers: totalViewers, totalViews: totalViews))
-                        .font(.system(size: 11, weight: .regular))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.58))
                 }
 
@@ -117,9 +149,11 @@ struct StoryViewersBottomSheet: View {
 
                 Button(action: close) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 15, weight: .regular))
                         .frame(width: 30, height: 30)
                         .background(.white.opacity(0.12), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close viewers")
@@ -132,7 +166,7 @@ struct StoryViewersBottomSheet: View {
 
     private var viewerList: some View {
         ScrollView {
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 0) {
                 ForEach(viewers) { viewer in
                     StoryViewerPreviewRow(viewer: viewer)
                         .onAppear {
@@ -163,7 +197,7 @@ struct StoryViewersBottomSheet: View {
             ProgressView()
                 .tint(.white)
             Text("Loading viewers")
-                .font(.system(size: 12, weight: .medium))
+                .font(UBEYETypography.secondary)
                 .foregroundStyle(.white.opacity(0.7))
         }
         .frame(maxWidth: .infinity, minHeight: 170)
@@ -172,12 +206,12 @@ struct StoryViewersBottomSheet: View {
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "eye")
-                .font(.system(size: 22, weight: .bold))
+                .font(.system(size: 22, weight: .regular))
                 .foregroundStyle(.white.opacity(0.55))
             Text("No viewers yet")
-                .font(.system(size: 14, weight: .semibold))
+                .font(UBEYETypography.rowTitle)
             Text("People who view this story will appear here.")
-                .font(.system(size: 11, weight: .regular))
+                .font(UBEYETypography.caption)
                 .foregroundStyle(.white.opacity(0.55))
         }
         .multilineTextAlignment(.center)
@@ -188,7 +222,7 @@ struct StoryViewersBottomSheet: View {
     private func errorState(_ message: String) -> some View {
         VStack(spacing: 10) {
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(UBEYETypography.secondary)
                 .foregroundStyle(.white.opacity(0.72))
                 .multilineTextAlignment(.center)
 
@@ -201,7 +235,7 @@ struct StoryViewersBottomSheet: View {
     private func paginationError(_ message: String) -> some View {
         VStack(spacing: 8) {
             Text(message)
-                .font(.system(size: 11, weight: .medium))
+                .font(UBEYETypography.caption)
                 .foregroundStyle(.white.opacity(0.65))
                 .multilineTextAlignment(.center)
             retryButton
@@ -213,9 +247,9 @@ struct StoryViewersBottomSheet: View {
     private var retryButton: some View {
         Button(action: retry) {
             Label("Try again", systemImage: "arrow.clockwise")
-                .font(.system(size: 12, weight: .semibold))
+                .font(UBEYETypography.smallButton)
                 .padding(.horizontal, 14)
-                .frame(height: 34)
+                .frame(minHeight: 44)
                 .background(.white, in: Capsule())
                 .foregroundStyle(Color.ubeyeInk)
         }
@@ -233,10 +267,10 @@ struct StoryViewerPreviewRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(viewer.name)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(UBEYETypography.rowTitle)
                     .lineLimit(1)
                 Text("@\(viewer.handle)")
-                    .font(.system(size: 11, weight: .regular))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
             }
@@ -245,20 +279,26 @@ struct StoryViewerPreviewRow: View {
 
             VStack(alignment: .trailing, spacing: 3) {
                 Text(storyViewerTimestamp(viewer.lastViewedAt))
-                    .font(.system(size: 10, weight: .regular))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
 
                 if viewer.viewCount > 1 {
                     Text("\(viewer.viewCount) views")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.62))
                         .lineLimit(1)
                 }
             }
         }
-        .padding(10)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.vertical, 12)
+        .padding(.horizontal, 4)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(.white.opacity(0.12))
+                .frame(height: 0.5)
+                .padding(.leading, 48)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
             "\(viewer.name), at \(viewer.handle), \(viewer.viewCount) views, last viewed \(storyViewerTimestamp(viewer.lastViewedAt))"
@@ -306,9 +346,9 @@ struct StoryRepliesBottomSheet: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Replies")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(UBEYETypography.title)
                     Text("\(count) total")
-                        .font(.system(size: 11, weight: .regular))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.58))
                 }
 
@@ -316,9 +356,11 @@ struct StoryRepliesBottomSheet: View {
 
                 Button(action: close) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 15, weight: .regular))
                         .frame(width: 30, height: 30)
                         .background(.white.opacity(0.12), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close replies")
@@ -331,7 +373,7 @@ struct StoryRepliesBottomSheet: View {
 
     private var replyList: some View {
         ScrollView {
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 0) {
                 ForEach(replies) { reply in
                     StoryReplyPreviewRow(reply: reply)
                 }
@@ -347,7 +389,7 @@ struct StoryRepliesBottomSheet: View {
             ProgressView()
                 .tint(.white)
             Text("Loading replies")
-                .font(.system(size: 12, weight: .medium))
+                .font(UBEYETypography.secondary)
                 .foregroundStyle(.white.opacity(0.7))
         }
         .frame(maxWidth: .infinity, minHeight: 150)
@@ -356,12 +398,12 @@ struct StoryRepliesBottomSheet: View {
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "ellipsis.message")
-                .font(.system(size: 22, weight: .bold))
+                .font(.system(size: 22, weight: .regular))
                 .foregroundStyle(.white.opacity(0.55))
             Text("No replies yet")
-                .font(.system(size: 14, weight: .semibold))
+                .font(UBEYETypography.rowTitle)
             Text("Replies to this story will appear here.")
-                .font(.system(size: 11, weight: .regular))
+                .font(UBEYETypography.caption)
                 .foregroundStyle(.white.opacity(0.55))
         }
         .multilineTextAlignment(.center)
@@ -372,15 +414,15 @@ struct StoryRepliesBottomSheet: View {
     private func errorState(_ message: String) -> some View {
         VStack(spacing: 10) {
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(UBEYETypography.secondary)
                 .foregroundStyle(.white.opacity(0.72))
                 .multilineTextAlignment(.center)
 
             Button(action: retry) {
                 Label("Try again", systemImage: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(UBEYETypography.smallButton)
                     .padding(.horizontal, 14)
-                    .frame(height: 34)
+                    .frame(minHeight: 44)
                     .background(.white, in: Capsule())
                     .foregroundStyle(Color.ubeyeInk)
             }
@@ -402,18 +444,18 @@ struct StoryReplyPreviewRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(reply.actor.name)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(UBEYETypography.rowTitle)
                         .lineLimit(1)
 
                     Text("@\(reply.actor.handle)")
-                        .font(.system(size: 10, weight: .regular))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.5))
                         .lineLimit(1)
 
                     Spacer(minLength: 6)
 
                     Text(storyReplyTimestamp(reply.createdAt))
-                        .font(.system(size: 10, weight: .regular))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.5))
                         .lineLimit(1)
                 }
@@ -425,13 +467,19 @@ struct StoryReplyPreviewRow: View {
 
                 if reply.mediaUrl != nil {
                     Label("Media reply", systemImage: "photo")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.55))
                 }
             }
         }
-        .padding(10)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.vertical, 12)
+        .padding(.horizontal, 4)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(.white.opacity(0.12))
+                .frame(height: 0.5)
+                .padding(.leading, 48)
+        }
     }
 }
 
@@ -652,10 +700,9 @@ struct ReportStoryReasonView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 17, weight: .bold))
-                        .frame(width: 40, height: 40)
+                        .font(.system(size: 19, weight: .regular))
+                        .frame(width: 44, height: 44)
                         .foregroundStyle(Color.ubeyeInk)
-                        .background(Color.ubeyeSubtle, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close report story")
@@ -665,16 +712,16 @@ struct ReportStoryReasonView: View {
 
             VStack(alignment: .leading, spacing: 7) {
                 Text("Report story")
-                    .font(.system(size: 31, weight: .bold))
+                    .font(UBEYETypography.title)
                     .foregroundStyle(Color.ubeyeInk)
 
                 Text("Why are you reporting this story from \(creatorName)?")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.body)
                     .foregroundStyle(Color.ubeyeInk)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text("Choose the closest reason. Reports are reviewed against UBEYE's Community Guidelines.")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -684,11 +731,11 @@ struct ReportStoryReasonView: View {
     private func reasonSection(_ section: StoryReportReasonSection) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(section.title)
-                .font(.system(size: 13, weight: .bold))
+                .font(UBEYETypography.sectionTitle)
                 .foregroundStyle(Color.ubeyeMuted)
-                .textCase(.uppercase)
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 ForEach(section.reasons) { reason in
                     reasonRow(reason)
                 }
@@ -699,30 +746,32 @@ struct ReportStoryReasonView: View {
     private var detailsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Add details")
-                .font(.system(size: 15, weight: .bold))
+                .font(UBEYETypography.rowTitle)
                 .foregroundStyle(Color.ubeyeInk)
 
             TextEditor(text: $details)
-                .font(.system(size: 15, weight: .medium))
+                .font(UBEYETypography.body)
                 .frame(minHeight: 96)
                 .padding(10)
                 .scrollContentBackground(.hidden)
                 .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.ubeyeBorder, lineWidth: 1)
+                        .stroke(Color.ubeyeDivider, lineWidth: 0.5)
                 )
                 .accessibilityLabel("Additional report details")
 
             Text("Optional, but helpful for review.")
-                .font(.system(size: 12, weight: .semibold))
+                .font(UBEYETypography.caption)
                 .foregroundStyle(Color.ubeyeMuted)
         }
     }
 
     private var submitBar: some View {
         VStack(spacing: 10) {
-            Divider()
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
 
             VStack(spacing: 9) {
                 Button {
@@ -736,7 +785,7 @@ struct ReportStoryReasonView: View {
                         }
                         Text(isSubmitting ? "Submitting report" : "Submit report")
                     }
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.button)
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
                     .foregroundStyle(.white)
@@ -746,7 +795,7 @@ struct ReportStoryReasonView: View {
                 .disabled(selectedReason == nil || isSubmitting)
 
                 Text(selectedReason == nil ? "Select a reason to continue." : "UBEYE reviews reports and may remove content or restrict accounts.")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -763,7 +812,7 @@ struct ReportStoryReasonView: View {
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: reason.iconName)
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: 19, weight: .regular))
                     .frame(width: 34, height: 34)
                     .foregroundStyle(selectedReason == reason ? .white : Color.ubeyeRed)
                     .background(
@@ -773,10 +822,10 @@ struct ReportStoryReasonView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(reason.title)
-                        .font(.system(size: 15, weight: .bold))
+                        .font(UBEYETypography.rowTitle)
                         .foregroundStyle(Color.ubeyeInk)
                     Text(reason.subtitle)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -784,15 +833,19 @@ struct ReportStoryReasonView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Image(systemName: selectedReason == reason ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 20, weight: .regular))
                     .foregroundStyle(selectedReason == reason ? Color.ubeyeRed : Color.ubeyeMuted.opacity(0.55))
             }
             .padding(12)
-            .background(selectedReason == reason ? Color.ubeyeRed.opacity(0.055) : .white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(selectedReason == reason ? Color.ubeyeRed.opacity(0.5) : Color.ubeyeBorder, lineWidth: 1)
-            )
+            .frame(minHeight: 56)
+            .background(selectedReason == reason ? Color.ubeyeRed.opacity(0.04) : Color.ubeyePanel)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.ubeyeDivider)
+                    .frame(height: 0.5)
+                    .padding(.leading, 58)
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(reason.title)
@@ -908,7 +961,7 @@ struct StoryViewerActionIcon: View {
 
     var body: some View {
         Image(systemName: systemImage)
-            .font(.system(size: fontSize, weight: .bold))
+            .font(.system(size: fontSize, weight: .medium))
             .frame(width: size, height: size)
             .background(.black.opacity(0.22), in: Circle())
             .contentShape(Circle())

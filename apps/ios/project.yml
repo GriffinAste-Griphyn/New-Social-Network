@@ -34,8 +34,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.griffinaste.ubeye
         INFOPLIST_FILE: UBEYE/Info.plist
-        MARKETING_VERSION: "1.0.12"
-        CURRENT_PROJECT_VERSION: "449"
+        MARKETING_VERSION: "1.0.18"
+        CURRENT_PROJECT_VERSION: "480"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: UBEYE/UBEYE.entitlements
@@ -69,7 +69,7 @@ targets:
         UIBackgroundModes:
           - remote-notification
         NSCameraUsageDescription: UBEYE uses the camera to create story posts.
-        NSMicrophoneUsageDescription: UBEYE uses the microphone when recording video stories.
+        NSMicrophoneUsageDescription: UBEYE uses your microphone to record spoken answers, voice notes, and video stories.
         NSPhotoLibraryUsageDescription: UBEYE uses your photo library when you choose media for a story.
         NSPhotoLibraryAddUsageDescription: UBEYE can save edited story media to your library.
   UBEYETests:

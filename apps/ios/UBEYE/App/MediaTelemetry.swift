@@ -255,7 +255,7 @@ enum MediaPerformance {
         ]
         // Preserve identities and the counters used by QoE rollups when an
         // access log has more fields than the backend's metadata budget.
-        let priority = ["story", "installation", "phase", "playback", "delivery", "startup_state", "layer_ready_ms", "attachment_ms", "preroll_ms", "preparation_ms", "target", "result", "attempt", "bytes", "watchedMs", "downloadedMs", "indicatedBitrate", "observedBitrate", "width", "height", "reason", "generation", "media", "stalls", "transferDurationMs"]
+        let priority = ["story", "installation", "phase", "navigation", "measurement", "endpoint", "rendition", "playback", "delivery", "startup_state", "layer_ready_ms", "attachment_ms", "preroll_ms", "preparation_ms", "target", "result", "attempt", "bytes", "watchedMs", "downloadedMs", "indicatedBitrate", "observedBitrate", "width", "height", "reason", "generation", "media", "stalls", "transferDurationMs"]
         for key in priority + eventMetadata.keys.filter({ !priority.contains($0) }).sorted() {
             guard metadata.count < 32 else { break }
             if let value = eventMetadata[key], metadata[key] == nil {

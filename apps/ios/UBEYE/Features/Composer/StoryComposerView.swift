@@ -22,12 +22,15 @@ private enum ComposerOverlayInputMode: Identifiable {
 struct StoryComposerView: View {
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var pendingStoryUploads: PendingStoryUploadStore
+    @EnvironmentObject private var storyUploadNotice: StoryUploadNoticeStore
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraController()
     @StateObject private var store = StoryComposerStore()
     @State private var photoPickerItems: [PhotosPickerItem] = []
     @StateObject private var librarySelection = StoryLibrarySelectionLoader()
     @State private var selectedBatchMedia: [PickedStoryMedia] = []
+    @State private var previewIndex = 0
+    @State private var framingTask: Task<Void, Never>?
     @State private var overlayInputMode: ComposerOverlayInputMode?
     @State private var recordingStartedAt = Date()
     @State private var recordingElapsed: TimeInterval = 0
@@ -37,6 +40,7 @@ struct StoryComposerView: View {
     @State private var overlayFocusRequestAt: Date?
     @FocusState private var isOverlayInputFocused: Bool
     let isActive: Bool
+    let onUploadNeedsAttention: (PendingStoryUpload) -> Void
     let quotedReply: QuotedStoryReply?
     var clearQuotedReply: () -> Void = {}
     var onPendingUploadStarted: () -> Void = {}
@@ -64,16 +68,13 @@ struct StoryComposerView: View {
 
                 VStack(spacing: 0) {
                     ZStack(alignment: .top) {
-                        Label(
-                            selectedBatchMedia.count > 1
-                                ? "\(selectedBatchMedia.count) stories"
-                                : "Story",
-                            systemImage: "camera"
+                        StoryUploadActivitySurface(
+                            composerTitle: selectedBatchMedia.count > 1 ? "\(selectedBatchMedia.count) stories" : "Story",
+                            pendingUploads: pendingStoryUploads,
+                            notice: storyUploadNotice,
+                            onNeedsAttention: onUploadNeedsAttention
                         )
-                            .font(.system(size: 15, weight: .regular))
-                            .padding(.horizontal, 14)
-                            .frame(height: 38)
-                            .storyComposerPillChrome(backgroundOpacity: 0.30)
+                        .padding(.horizontal, 52)
 
                         HStack(alignment: .top) {
                             if hasSelectedMedia || librarySelection.isLoading {
@@ -106,8 +107,13 @@ struct StoryComposerView: View {
                                     }
                                     .buttonStyle(UBEYEPressButtonStyle(pressedScale: 0.9))
                                     .disabled(camera.isRecording || camera.isCapturingPhoto)
-                                } else if selectedBatchMedia.count <= 1 {
-                                    composerToolRail
+                                } else {
+                                    if selectedBatchMedia.count <= 1 {
+                                        composerToolRail
+                                    }
+                                    if !librarySelection.isLoading, case .image(let image) = previewMedia {
+                                        framingButton(for: image)
+                                    }
                                 }
                             }
                         }
@@ -124,14 +130,14 @@ struct StoryComposerView: View {
                                  ? "Loading media \(min(librarySelection.completedCount + 1, librarySelection.totalCount)) of \(librarySelection.totalCount)"
                                  : "Loading selected media")
                         }
-                        .font(.system(size: 14))
+                        .font(UBEYETypography.secondary)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .storyComposerPillChrome()
                         .padding(.bottom, 16)
                     } else if let uploadStatus = store.uploadStatus {
                         Text(uploadStatus)
-                            .font(.system(size: 13, weight: .regular))
+                            .font(UBEYETypography.caption)
                             .tracking(0.1)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
@@ -139,7 +145,7 @@ struct StoryComposerView: View {
                             .padding(.bottom, 16)
                     } else if let error = store.error ?? (stagedMedia == nil ? camera.error : nil) {
                         Text(error)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(UBEYETypography.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
@@ -148,12 +154,12 @@ struct StoryComposerView: View {
                             .padding(.bottom, 16)
                     } else if camera.isCapturingPhoto {
                         Text("Preparing photo")
-                            .font(.system(size: 14, weight: .regular))
+                            .font(UBEYETypography.secondary)
                             .foregroundStyle(.white.opacity(0.76))
                             .padding(.bottom, 24)
                     } else if stagedMedia == nil {
                         Text("Tap for photo, hold for video")
-                            .font(.system(size: 14, weight: .regular))
+                            .font(UBEYETypography.secondary)
                             .foregroundStyle(.white.opacity(0.72))
                             .padding(.bottom, 24)
                     }
@@ -185,6 +191,7 @@ struct StoryComposerView: View {
                 store.resumeEarlyUpload(api: api, media: selectedBatchMedia.isEmpty ? store.selectedMedia.map { [$0] } ?? [] : selectedBatchMedia)
                 camera.start()
             } else {
+                cancelReframing()
                 store.persistTextDraft()
                 isOverlayInputFocused = false
                 librarySelection.cancel()
@@ -200,6 +207,7 @@ struct StoryComposerView: View {
             store.applyQuotedReply(quote)
         }
         .onDisappear {
+            cancelReframing()
             librarySelection.cancel()
             store.suspendEarlyUpload(api: api)
             store.persistTextDraft()
@@ -253,6 +261,24 @@ struct StoryComposerView: View {
     @ViewBuilder
     private var composerFooter: some View {
         VStack(spacing: 12) {
+            if selectedBatchMedia.count > 1, !librarySelection.isLoading {
+                HStack(spacing: 12) {
+                    Button { previewIndex -= 1 } label: {
+                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                    }
+                    .disabled(previewIndex == 0)
+                    .accessibilityLabel("Previous story")
+                    Text("\(previewIndex + 1) / \(selectedBatchMedia.count)")
+                        .font(UBEYETypography.secondary).monospacedDigit()
+                    Button { previewIndex += 1 } label: {
+                        Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                    }
+                    .disabled(previewIndex >= selectedBatchMedia.count - 1)
+                    .accessibilityLabel("Next story")
+                }
+                .storyComposerPillChrome()
+                .disabled(framingTask != nil || store.isUploading)
+            }
             Group {
                 if stagedMedia == nil {
                     captureFooter
@@ -275,6 +301,7 @@ struct StoryComposerView: View {
             ) {
                 LibraryPickerThumbnail(image: latestLibraryThumbnail)
             }
+            .accessibilityLabel("Choose photos and videos")
             .disabled(store.isUploading || camera.isCapturingPhoto || camera.isRecording)
 
             Spacer()
@@ -317,9 +344,9 @@ struct StoryComposerView: View {
             if selectedBatchMedia.count > 1 {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(selectedBatchMedia.count) separate stories")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(UBEYETypography.secondary)
                     Text("They’ll upload in the background")
-                        .font(.system(size: 11, weight: .regular))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.68))
                 }
             }
@@ -334,6 +361,53 @@ struct StoryComposerView: View {
             return selectedBatchMedia
         }
         return (stagedMedia ?? store.selectedMedia).map { [$0] } ?? []
+    }
+
+    private var previewMedia: PickedStoryMedia? {
+        selectedBatchMedia[safe: previewIndex] ?? stagedMedia ?? store.selectedMedia
+    }
+
+    private func framingButton(for image: StoryImageUpload) -> some View {
+        let target: StoryImageContentMode = image.contentMode == .fill ? .fit : .fill
+        return Button {
+            guard framingTask == nil, !store.isUploading else { return }
+            UBEYEFeedback.selection()
+            framingTask = Task { @MainActor in
+                let updated = await image.reframed(to: target)
+                guard !Task.isCancelled else { return }
+                framingTask = nil
+                guard let updated else {
+                    store.error = "Couldn’t change the framing. Try again."
+                    return
+                }
+                if selectedBatchMedia.isEmpty {
+                    stagedMedia = .image(updated)
+                    store.selectedMedia = stagedMedia
+                } else {
+                    selectedBatchMedia[previewIndex] = .image(updated)
+                    if previewIndex == 0 { stagedMedia = .image(updated) }
+                    store.prepareSelectionLocally(selectedBatchMedia)
+                }
+            }
+        } label: {
+            Group {
+                if framingTask != nil {
+                    ProgressView().tint(.white)
+                } else {
+                    Text(target == .fit ? "Fit" : "Fill").font(.system(size: 15, weight: .medium))
+                }
+            }
+            .storyComposerCircularChrome()
+        }
+        .buttonStyle(UBEYEPressButtonStyle(pressedScale: 0.9))
+        .disabled(framingTask != nil || store.isUploading)
+        .accessibilityLabel(target == .fit ? "Fit entire photo" : "Fill story with photo")
+        .accessibilityIdentifier("story-photo-framing")
+    }
+
+    private func cancelReframing() {
+        framingTask?.cancel()
+        framingTask = nil
     }
 
     private var hasSelectedMedia: Bool {
@@ -357,7 +431,7 @@ struct StoryComposerView: View {
                 uploadButtonIcon
                 if selectedBatchMedia.count > 1 {
                     Text("Post \(selectedBatchMedia.count)")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(UBEYETypography.button)
                 }
             }
             .foregroundStyle(.white)
@@ -368,7 +442,7 @@ struct StoryComposerView: View {
             .storyComposerPillChrome(backgroundOpacity: 0.42)
         }
         .buttonStyle(UBEYEPressButtonStyle(pressedScale: 0.9))
-        .disabled(store.isUploading)
+        .disabled(store.isUploading || framingTask != nil || librarySelection.isLoading)
         .accessibilityLabel(
             selectedBatchMedia.count > 1
                 ? "Upload \(selectedBatchMedia.count) separate stories"
@@ -486,9 +560,8 @@ struct StoryComposerView: View {
     @ViewBuilder
     private func positionedComposerOverlay(in containerSize: CGSize) -> some View {
         if hasSelectedMedia {
-            let canvasLayout = StoryCanvasLayout(containerSize: containerSize)
             composerOverlayLayer
-                .storyCanvasFrame(canvasLayout)
+                .storyComposerCanvasFrame(in: containerSize)
         } else {
             composerOverlayLayer
         }
@@ -628,7 +701,7 @@ struct StoryComposerView: View {
 
     @ViewBuilder
     private var mediaPreview: some View {
-        switch stagedMedia ?? store.selectedMedia {
+        switch previewMedia {
         case .image(let upload):
             storyImagePreview(upload.image)
         case .video(let video):
@@ -669,10 +742,8 @@ struct StoryComposerView: View {
 
     private func storyImagePreview(_ image: UIImage) -> some View {
         GeometryReader { proxy in
-            let canvasLayout = StoryCanvasLayout(containerSize: proxy.size)
-
             StoryCanvasImage(image: Image(uiImage: image))
-                .storyCanvasFrame(canvasLayout)
+                .storyComposerCanvasFrame(in: proxy.size)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -680,13 +751,12 @@ struct StoryComposerView: View {
 
     private func storyVideoPreview(url: URL, mirrorsHorizontally: Bool) -> some View {
         GeometryReader { proxy in
-            let canvasLayout = StoryCanvasLayout(containerSize: proxy.size)
-
             StoryVideoPreview(
                 url: url,
+                isActive: isActive && scenePhase == .active && !store.isUploading,
                 mirrorsHorizontally: mirrorsHorizontally
             )
-            .storyCanvasFrame(canvasLayout)
+            .storyComposerCanvasFrame(in: proxy.size)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -695,7 +765,8 @@ struct StoryComposerView: View {
     private var metadataFields: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Story details")
-                .font(.headline)
+                .font(UBEYETypography.sectionTitle)
+                .foregroundStyle(Color.ubeyeMuted)
             composerTextField(
                 "Caption",
                 text: $store.caption,
@@ -733,15 +804,22 @@ struct StoryComposerView: View {
                 }
             )
         )
+            .font(UBEYETypography.body)
             .padding()
             .frame(height: 52)
-            .background(Color.ubeyeSubtle)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Color.ubeyePanel)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.ubeyeDivider)
+                    .frame(height: 0.5)
+            }
             .textInputAutocapitalization(.sentences)
             .foregroundStyle(Color.ubeyeInk)
     }
 
     private func loadPickedItems(_ items: [PhotosPickerItem]) {
+        cancelReframing()
+        previewIndex = 0
         stagedMedia = nil
         selectedBatchMedia = []
         store.selectedMedia = nil
@@ -749,9 +827,7 @@ struct StoryComposerView: View {
         store.uploadStatus = nil
         overlayInputMode = nil
         isOverlayInputFocused = false
-        camera.capturedPhoto = nil
-        camera.capturedPhotoPreview = nil
-        camera.capturedVideoURL = nil
+        clearCameraCapture()
 
         librarySelection.load(count: items.count, importItem: { index in
             let item = items[index]
@@ -765,7 +841,7 @@ struct StoryComposerView: View {
                 return .image(image.upload)
             }
             guard let data = try await item.loadTransferable(type: Data.self),
-                  let image = await StoryImageUpload.prepare(data: data) else { return nil }
+                  let image = await StoryImageUpload.prepareLibraryPhoto(.bytes(data)) else { return nil }
             return .image(image)
         }, onMediaLoaded: { media in
             if media.count == 1, let first = media.first { enterComposer(with: first) }
@@ -878,7 +954,7 @@ struct StoryComposerView: View {
     }
 
     private func uploadSelectedMedia() async {
-        guard !store.isUploading, !librarySelection.isLoading else {
+        guard !store.isUploading, !librarySelection.isLoading, framingTask == nil else {
             return
         }
 
@@ -902,23 +978,32 @@ struct StoryComposerView: View {
             return
         }
 
+        var submitted = false
         if let response = await store.upload(
             api: api,
             pendingUploads: pendingStoryUploads,
             onPendingUploadStarted: { _ in
+                submitted = true
+                clearCameraCapture()
                 stagedMedia = nil
                 onPendingUploadStarted()
             }
         ) {
-            UBEYEFeedback.success()
-            stagedMedia = nil
             onUploadRegistered(response)
-        } else if store.error != nil {
+        } else if !submitted, store.error != nil {
             UBEYEFeedback.error()
         }
     }
 
+    private func clearCameraCapture() {
+        camera.capturedPhoto = nil
+        camera.capturedPhotoPreview = nil
+        camera.capturedVideoURL = nil
+    }
+
     private func resetCapture(clearQuote: Bool = false) {
+        cancelReframing()
+        previewIndex = 0
         librarySelection.cancel()
         for media in selectedBatchMedia {
             if case .video(let video) = media {
@@ -943,12 +1028,12 @@ struct StoryComposerView: View {
         }
         overlayInputMode = nil
         isOverlayInputFocused = false
-        camera.capturedPhoto = nil
-        camera.capturedPhotoPreview = nil
-        camera.capturedVideoURL = nil
+        clearCameraCapture()
     }
 
     private func enterComposer(with media: PickedStoryMedia) {
+        cancelReframing()
+        previewIndex = 0
         selectedBatchMedia = []
         store.error = nil
         store.uploadStatus = nil

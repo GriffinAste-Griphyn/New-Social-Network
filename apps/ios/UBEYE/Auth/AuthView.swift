@@ -21,15 +21,16 @@ struct AuthView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         if auth.stage != .landing {
                             Text(stageEyebrow)
-                                .font(.system(size: 17, weight: .black))
-                                .foregroundStyle(Color.ubeyeMuted.opacity(0.7))
+                                .font(UBEYETypography.sectionTitle)
+                                .foregroundStyle(Color.ubeyeMuted)
                         }
                         Text(stageTitle)
-                            .font(.system(size: auth.stage == .landing ? 34 : 30, weight: .bold))
+                            .font(auth.stage == .landing ? UBEYETypography.hero : UBEYETypography.title)
+                            .accessibilityAddTraits(.isHeader)
                             .foregroundStyle(Color.ubeyeInk)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(stageSubtitle)
-                            .font(.system(size: 16, weight: .medium))
+                            .font(UBEYETypography.body)
                             .foregroundStyle(Color.ubeyeMuted)
                     }
 
@@ -48,7 +49,8 @@ struct AuthView: View {
                             auth.message = nil
                         } label: {
                             Label("Back", systemImage: "chevron.left")
-                                .font(.subheadline.weight(.semibold))
+                                .font(UBEYETypography.button)
+                                .frame(minHeight: 44)
                         }
                         .foregroundStyle(Color.ubeyeMuted)
                     }
@@ -65,7 +67,7 @@ struct AuthView: View {
                         SettingsView()
                     } label: {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(UBEYETypography.button)
                             .foregroundStyle(Color.ubeyeMuted)
                     }
                 }
@@ -77,11 +79,11 @@ struct AuthView: View {
     private var stageEyebrow: String {
         switch auth.stage {
         case .landing: ""
-        case .signup: "CREATE ACCOUNT"
-        case .login: "WELCOME BACK"
-        case .verify: "EMAIL CODE"
-        case .profile: "CREATOR PROFILE"
-        case .forgot: "PASSWORD RESET"
+        case .signup: "Create account"
+        case .login: "Welcome back"
+        case .verify: "Email code"
+        case .profile: "Creator profile"
+        case .forgot: "Password reset"
         }
     }
 
@@ -121,13 +123,14 @@ struct AuthView: View {
                         auth.stage = .login
                     } label: {
                             Text("Log in")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(UBEYETypography.button)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 50)
+                            .padding(.vertical, 14)
+                            .frame(minHeight: 50)
                             .foregroundStyle(Color.ubeyeInk)
                             .background(Color.white)
                             .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.ubeyeBorder, lineWidth: 1))
+                            .overlay(Capsule().stroke(Color.ubeyeDivider, lineWidth: 0.5))
                     }
                 }
             case .login:
@@ -141,7 +144,8 @@ struct AuthView: View {
                 Button("Forgot password?") {
                     auth.stage = .forgot
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(UBEYETypography.button)
+                .frame(minHeight: 44)
                 .foregroundStyle(Color.ubeyeMuted)
             case .signup:
                 AuthTextField(title: "Email", text: $email, keyboard: .emailAddress)
@@ -164,7 +168,8 @@ struct AuthView: View {
                 Button("Resend code") {
                     Task { await auth.resendVerificationCode(api: api) }
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(UBEYETypography.button)
+                .frame(minHeight: 44)
                 .foregroundStyle(Color.ubeyeMuted)
             case .profile:
                 AuthTextField(title: "Display name", text: $displayName)
@@ -179,8 +184,7 @@ struct AuthView: View {
                 }
             }
         }
-        .padding(auth.stage == .landing ? 18 : 16)
-        .ubeyeCard()
+        .padding(.top, 6)
     }
 
     private var signupLegalAgreementView: some View {
@@ -190,9 +194,10 @@ struct AuthView: View {
                     hasAcceptedTerms.toggle()
                 } label: {
                     Image(systemName: hasAcceptedTerms ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 19, weight: .regular))
                         .foregroundStyle(hasAcceptedTerms ? Color.ubeyeRed : Color.ubeyeMuted)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(hasAcceptedTerms ? "Terms accepted" : "Accept terms")
@@ -202,11 +207,11 @@ struct AuthView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Terms and policies")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(UBEYETypography.smallButton)
                             .foregroundStyle(Color.ubeyeInk)
 
                         Text("I agree to UBEYE's Terms and Community Guidelines and acknowledge the Privacy Policy.")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(UBEYETypography.caption)
                             .foregroundStyle(Color.ubeyeMuted)
                             .lineSpacing(1)
                             .fixedSize(horizontal: false, vertical: true)
@@ -217,7 +222,7 @@ struct AuthView: View {
                 .accessibilityLabel(hasAcceptedTerms ? "Terms accepted" : "Accept terms")
             }
             legalDocumentLinks
-                .padding(.leading, 33)
+                .padding(.leading, 53)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 10)
@@ -227,19 +232,25 @@ struct AuthView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(hasAcceptedTerms ? Color.ubeyeRed.opacity(0.28) : Color.ubeyeBorder.opacity(0.9), lineWidth: 1)
+                .stroke(hasAcceptedTerms ? Color.ubeyeRed.opacity(0.28) : Color.ubeyeDivider, lineWidth: 0.5)
         )
     }
 
     private var legalDocumentLinks: some View {
-        HStack(spacing: 12) {
-            Link("Terms", destination: LegalDocuments.termsURL)
-            Link("Privacy", destination: LegalDocuments.privacyPolicyURL)
-            Link("Community Guidelines", destination: LegalDocuments.communityGuidelinesURL)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { legalLinks }
+            VStack(alignment: .leading, spacing: 0) { legalLinks }
         }
-        .font(.system(size: 12, weight: .bold))
+        .font(UBEYETypography.smallButton)
         .foregroundStyle(Color.ubeyeRed)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var legalLinks: some View {
+        Link("Terms", destination: LegalDocuments.termsURL).frame(minHeight: 44)
+        Link("Privacy", destination: LegalDocuments.privacyPolicyURL).frame(minHeight: 44)
+        Link("Community Guidelines", destination: LegalDocuments.communityGuidelinesURL).frame(minHeight: 44)
     }
 }
 
@@ -294,9 +305,10 @@ private struct AuthSecureField: View {
                 isPasswordVisible.toggle()
             } label: {
                 Image(systemName: isPasswordVisible ? "eye.slash" : "eye")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(Color.ubeyeMuted)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPasswordVisible ? "Hide password" : "Show password")
@@ -319,8 +331,8 @@ private struct AuthInlinePlaceholder: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(Color.ubeyeMuted.opacity(0.72))
+            .font(UBEYETypography.body)
+            .foregroundStyle(Color.ubeyeMuted)
             .lineLimit(1)
             .minimumScaleFactor(0.82)
             .allowsHitTesting(false)

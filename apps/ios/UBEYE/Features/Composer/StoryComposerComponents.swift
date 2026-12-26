@@ -187,7 +187,7 @@ struct EditableStoryOverlayChip: View {
             if isEditing {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .regular))
                         .frame(height: 28)
                 }
 
@@ -220,7 +220,7 @@ struct EditableStoryOverlayChip: View {
             } else {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .regular))
                 }
 
                 Text(displayText ?? sanitizedInputValue(text, preservesTrailingSpace: false))
@@ -459,7 +459,7 @@ struct PickedImage: Transferable {
     }
 
     static func importFile(_ file: URL) async throws -> PickedImage {
-        guard let upload = await StoryImageUpload.prepare(fileURL: file, fallbackFileName: file.lastPathComponent) else {
+        guard let upload = await StoryImageUpload.prepareLibraryPhoto(.file(file)) else {
             throw APIClientError.invalidResponse
         }
         return PickedImage(upload: upload)
@@ -501,7 +501,7 @@ struct StoryShutterButton: View {
 
             if isRecording {
                 Text("\(segmentCount)/\(maxSegments)")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(UBEYETypography.smallButton)
                     .foregroundStyle(Color.ubeyeInk)
             }
         }
@@ -554,16 +554,21 @@ struct StoryShutterButton: View {
 
 struct StoryVideoPreview: UIViewRepresentable {
     let url: URL
+    let isActive: Bool
     var mirrorsHorizontally = false
 
     func makeUIView(context: Context) -> StoryVideoPreviewView {
         let view = StoryVideoPreviewView()
-        view.configure(url: url, mirrorsHorizontally: mirrorsHorizontally)
+        view.configure(url: url, mirrorsHorizontally: mirrorsHorizontally, isActive: isActive)
         return view
     }
 
     func updateUIView(_ uiView: StoryVideoPreviewView, context: Context) {
-        uiView.configure(url: url, mirrorsHorizontally: mirrorsHorizontally)
+        uiView.configure(url: url, mirrorsHorizontally: mirrorsHorizontally, isActive: isActive)
+    }
+
+    static func dismantleUIView(_ uiView: StoryVideoPreviewView, coordinator: ()) {
+        uiView.stop()
     }
 }
 
@@ -614,6 +619,7 @@ final class StoryVideoPreviewView: UIView {
     private var looper: AVPlayerLooper?
     private var currentURL: URL?
     private var isMirrored = false
+    private var isPlaybackActive = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -634,25 +640,56 @@ final class StoryVideoPreviewView: UIView {
         playerLayer.frame = bounds
     }
 
-    func configure(url: URL, mirrorsHorizontally: Bool) {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updatePlayback()
+    }
+
+    func configure(url: URL, mirrorsHorizontally: Bool, isActive: Bool = true) {
         updateMirroring(mirrorsHorizontally)
 
         guard currentURL != url else {
-            player?.play()
+            isPlaybackActive = isActive
+            updatePlayback()
             return
         }
 
+        stop()
         currentURL = url
-        AppAudioSession.configureForVideoPlayback()
+        isPlaybackActive = isActive
         let item = AVPlayerItem(url: url)
-        let queuePlayer = AVQueuePlayer(playerItem: item)
+        let queuePlayer = AVQueuePlayer()
         queuePlayer.isMuted = false
         queuePlayer.volume = 1
         queuePlayer.actionAtItemEnd = .none
         looper = AVPlayerLooper(player: queuePlayer, templateItem: item)
         player = queuePlayer
         playerLayer.player = queuePlayer
-        queuePlayer.play()
+        updatePlayback()
+    }
+
+    private func updatePlayback() {
+        // Tabs remain mounted at opacity zero. Window attachment alone is not
+        // visibility; the composer also supplies tab, scene, and upload state.
+        guard isPlaybackActive, window != nil else {
+            player?.pause()
+            return
+        }
+        if let player, player.rate == 0 {
+            AppAudioSession.configureForVideoPlayback()
+            player.play()
+        }
+    }
+
+    func stop() {
+        isPlaybackActive = false
+        player?.pause()
+        looper?.disableLooping()
+        looper = nil
+        player?.removeAllItems()
+        playerLayer.player = nil
+        player = nil
+        currentURL = nil
     }
 
     private func updateMirroring(_ mirrorsHorizontally: Bool) {

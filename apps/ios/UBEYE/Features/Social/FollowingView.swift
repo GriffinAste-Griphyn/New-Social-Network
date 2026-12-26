@@ -67,14 +67,9 @@ struct FollowingView: View {
                                     )
                                     selectedStory = StoryRoute(id: story.id, source: .followingFeed)
                                 }
+                                .storyViewportCandidate("following:" + story.id)
                                 .onAppear {
                                     guard isTabActive, scenePhase == .active else { return }
-                                    mediaEngine.prefetchStoryStacks(
-                                        ids: [story.id],
-                                        api: api,
-                                        priority: .visible,
-                                        limit: 1
-                                    )
                                     if story.id == stories.last?.id {
                                         Task {
                                             await store.loadNextPage(api: api, mediaEngine: mediaEngine)
@@ -95,7 +90,7 @@ struct FollowingView: View {
                                     }
                                 } label: {
                                     Label("Retry loading more", systemImage: "arrow.clockwise")
-                                        .font(.system(size: 14, weight: .bold))
+                                        .font(UBEYETypography.button)
                                         .frame(maxWidth: .infinity, minHeight: 46)
                                         .foregroundStyle(Color.ubeyeRed)
                                 }
@@ -107,6 +102,17 @@ struct FollowingView: View {
                 .padding(.horizontal, UBEYEMetrics.screenInset)
                 .padding(.top, 16)
                 .padding(.bottom, 108)
+            }
+            .storyViewportPreheating(enabled: isTabActive && scenePhase == .active && selectedStory == nil,
+                candidates: (store.feed?.verticalFollowingStories ?? []).map {
+                    StoryViewportCandidate(key: "following:" + $0.id, storyId: $0.id, group: "following",
+                        imageURL: $0.playbackPlaceholderUrl ?? $0.playbackThumbnailUrl)
+                }) { owner, candidates, direction, velocity in
+                mediaEngine.updatePredictiveStoryIntent(owner: owner, ids: candidates.map(\.storyId),
+                    imageURLs: candidates.compactMap(\.imageURL), api: api,
+                    direction: direction >= 0 ? .forward : .backward, velocityItemsPerSecond: velocity)
+            } onDeactivate: { owner in
+                mediaEngine.releasePredictiveStoryIntent(owner: owner)
             }
             .refreshable {
                 await store.load(api: api, mediaEngine: mediaEngine, useDiskCache: false)
@@ -120,6 +126,9 @@ struct FollowingView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .followingQueueDidChange)) { _ in
                 api.invalidateStoryStacks()
+                refreshController.request()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .storyAvailabilityDidChange)) { _ in
                 refreshController.request()
             }
             .onReceive(NotificationCenter.default.publisher(for: .storyUploadDidComplete)) { _ in
@@ -157,12 +166,12 @@ struct FollowingView: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Following")
-                    .font(.system(size: 30, weight: .semibold))
+                    .font(UBEYETypography.title)
                     .foregroundStyle(Color.ubeyeInk)
 
                 if let count = store.feed?.verticalFollowingStories.count, count > 0 {
                     Text("\(count) live stor\(count == 1 ? "y" : "ies")")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
             }
@@ -211,6 +220,8 @@ private struct FollowingStoryLoadingCard: View {
 }
 
 private struct FollowingStoryFeedCard: View {
+    @Environment(\.storyViewportImagePurposes) private var imagePurposes
+    @EnvironmentObject private var mediaEngine: MediaEngine
     let story: StoryCard
     var onPress: () -> Void = {}
     let action: () -> Void
@@ -218,7 +229,8 @@ private struct FollowingStoryFeedCard: View {
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
-                CachedAsyncImage(url: story.playbackThumbnailUrl ?? story.playbackMediaUrl) { image in
+                CachedAsyncImage(url: story.playbackThumbnailUrl ?? story.playbackMediaUrl,
+                    requestPurpose: imagePurposes.map { $0["following:" + story.id] ?? .deferred } ?? .visible) { image in
                     ZStack(alignment: .bottomLeading) {
                         image.resizable().scaledToFill()
                         LinearGradient(
@@ -231,7 +243,7 @@ private struct FollowingStoryFeedCard: View {
                         }
                     }
                 } placeholder: {
-                    FollowingStoryCardSkeleton()
+                    StoryCardPlaceholder()
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 238)
@@ -240,7 +252,7 @@ private struct FollowingStoryFeedCard: View {
                 HStack(alignment: .bottom, spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(story.creator)
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.title3.weight(.regular))
                             .foregroundStyle(.white)
                             .lineLimit(2)
 
@@ -253,7 +265,7 @@ private struct FollowingStoryFeedCard: View {
                                 Text(postedLabel)
                             }
                         }
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(.white.opacity(0.78))
                         .lineLimit(1)
                     }
@@ -262,7 +274,7 @@ private struct FollowingStoryFeedCard: View {
 
                     if story.assetKind == .video {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 14, weight: .bold))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 34)
                             .background(.white.opacity(0.18), in: Circle())
@@ -275,24 +287,8 @@ private struct FollowingStoryFeedCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .storyPressPrewarm(onPress)
+        .storyPressPrewarm(onPress, onCancel: { mediaEngine.cancelTouchedStoryPreparation() })
         .accessibilityLabel("\(story.creator)'s story")
-    }
-}
-
-private struct FollowingStoryCardSkeleton: View {
-    var body: some View {
-        ZStack {
-            UBEYESkeletonBlock()
-
-            VStack(alignment: .leading, spacing: 9) {
-                UBEYESkeletonLine(width: 112, height: 12)
-                UBEYESkeletonLine(width: 72, height: 10)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-            .padding(16)
-        }
-        .accessibilityHidden(true)
     }
 }
 

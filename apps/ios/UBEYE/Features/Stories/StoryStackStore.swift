@@ -1,3 +1,4 @@
+import Combine
 import AVKit
 import CryptoKit
 import SwiftUI
@@ -5,9 +6,25 @@ import UIKit
 
 @MainActor
 final class StoryStackStore: ObservableObject {
-    @Published var stack: StoryStack?
+    @Published private var sourceStack: StoryStack?
+    private var deletions: StoryDeletionStore?
+    private var deletionObservation: AnyCancellable?
+    var stack: StoryStack? {
+        get { sourceStack.map { deletions?.filtering($0) ?? $0 } }
+        set { sourceStack = newValue }
+    }
+
+    func observeDeletions(_ store: StoryDeletionStore) {
+        guard deletions !== store else { return }
+        deletions = store
+        deletionObservation = store.$revision.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
+    @Published private(set) var isPreviewStack = false
+    private var loadGeneration = 0
     @Published var isLoading = false
     @Published var error: String?
+    @Published private(set) var loadErrorStatusCode: Int?
+    var isStoryUnavailable: Bool { loadErrorStatusCode == 404 || loadErrorStatusCode == 410 }
     @Published var replyText = "" {
         didSet {
             persistActiveReplyDraft()
@@ -47,29 +64,65 @@ final class StoryStackStore: ObservableObject {
         pendingUploads: PendingStoryUploadStore? = nil,
         account: MobileAccount? = nil
     ) async {
-        if stack == nil, let cached = await api.cachedStoryStackForDisplay(storyId: storyId) {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let accountIdentity = api.feedSessionIdentity
+        observeDeletions(api.storyDeletions)
+        isLoading = true
+        loadErrorStatusCode = nil
+        if stack == nil, let cached = api.memoryCachedStoryStack(storyId: storyId) {
             let displayStack = pendingUploads?.storyStackByMergingPendingUploads(into: cached.story, account: account) ?? cached.story
-            applyLoadedStack(displayStack)
-            mediaEngine.prepare(stack: displayStack, around: 0, activeIdentity: nil)
+            let activeIndex = applyLoadedStack(displayStack)
+            prepareVisibleMedia(stack ?? displayStack, around: activeIndex, mediaEngine: mediaEngine)
+        }
+        if stack == nil, let descriptor = api.initialPlaybackDescriptor(storyId: storyId) {
+            // Display synchronously before disk work. A descriptor is an opening
+            // frame, never a complete cached stack or a known final boundary.
+            isPreviewStack = true
+            let activeIndex = applyLoadedStack(descriptor.story)
+            prepareVisibleMedia(descriptor.story, around: activeIndex, mediaEngine: mediaEngine)
+        }
+        if stack == nil || isPreviewStack,
+           let cached = await api.cachedStoryStackForDisplay(storyId: storyId) {
+            guard generation == loadGeneration, accountIdentity == api.feedSessionIdentity, !Task.isCancelled else { return }
+            let displayStack = pendingUploads?.storyStackByMergingPendingUploads(into: cached.story, account: account) ?? cached.story
+            let activeIndex = applyLoadedStack(displayStack)
+            prepareVisibleMedia(stack ?? displayStack, around: activeIndex, mediaEngine: mediaEngine)
+            isPreviewStack = false
         } else if stack == nil,
                   storyId == "my-story",
                   let pendingStack = pendingUploads?.storyStackByMergingPendingUploads(into: nil, account: account) {
-            applyLoadedStack(pendingStack)
-            mediaEngine.prepare(stack: pendingStack, around: 0, activeIdentity: nil)
+            let activeIndex = applyLoadedStack(pendingStack)
+            prepareVisibleMedia(stack ?? pendingStack, around: activeIndex, mediaEngine: mediaEngine)
         }
-
-        isLoading = stack == nil
+        guard generation == loadGeneration, accountIdentity == api.feedSessionIdentity, !Task.isCancelled else { return }
+        isLoading = stack == nil || isPreviewStack
         error = nil
         do {
             let response = try await api.storyStack(storyId: storyId, refresh: true)
+            guard generation == loadGeneration, accountIdentity == api.feedSessionIdentity, !Task.isCancelled else { return }
             let displayStack = pendingUploads?.storyStackByMergingPendingUploads(into: response.story, account: account) ?? response.story
-            applyLoadedStack(displayStack)
-            mediaEngine.prepare(stack: displayStack, around: 0, activeIdentity: nil)
+            let activeIndex = applyLoadedStack(displayStack)
+            prepareVisibleMedia(stack ?? displayStack, around: activeIndex, mediaEngine: mediaEngine)
+            isPreviewStack = false
         } catch {
+            guard generation == loadGeneration, accountIdentity == api.feedSessionIdentity, !Task.isCancelled else { return }
+            loadErrorStatusCode = (error as? APIClientError)?.statusCode
+            if let status = loadErrorStatusCode, [401, 403, 404, 410].contains(status) {
+                // A fresh missing/unauthorized response supersedes every cached
+                // stack, including full stacks restored from disk or memory.
+                stack = nil
+                isPreviewStack = false
+                api.invalidateStoryStacks(ids: [storyId])
+                if isStoryUnavailable {
+                    api.invalidateMobileFeedCache()
+                    NotificationCenter.default.post(name: .storyAvailabilityDidChange, object: storyId)
+                }
+            }
             if storyId == "my-story",
-               let pendingStack = pendingUploads?.storyStackByMergingPendingUploads(into: stack, account: account) {
-                applyLoadedStack(pendingStack)
-                mediaEngine.prepare(stack: pendingStack, around: 0, activeIdentity: nil)
+               let pendingStack = pendingUploads?.storyStackByMergingPendingUploads(into: sourceStack, account: account) {
+                let activeIndex = applyLoadedStack(pendingStack)
+                prepareVisibleMedia(stack ?? pendingStack, around: activeIndex, mediaEngine: mediaEngine)
                 self.error = nil
             } else {
                 self.error = error.localizedDescription
@@ -78,13 +131,24 @@ final class StoryStackStore: ObservableObject {
         isLoading = false
     }
 
-    private func applyLoadedStack(_ nextStack: StoryStack) {
+    private func prepareVisibleMedia(_ stack: StoryStack, around index: Int, mediaEngine: MediaEngine) {
+        let item = stack.items[safe: index]
+        // The destination is required work. Marking it as speculative lets the
+        // buffering notification cancel its staged player before viewer checkout.
+        mediaEngine.prepare(stack: stack, around: index,
+                            activeIdentity: item?.isPlayableVideo == true ? item?.playbackIdentity : nil)
+    }
+
+    private func applyLoadedStack(_ nextStack: StoryStack) -> Int {
         stack = nextStack
-        impressionStartedAt = Date()
-        lastImpressionStoryId = nextStack.items.first?.id
-        if let firstStoryId = nextStack.items.first?.id {
-            activateReplyDraft(for: firstStoryId)
+        let items = stack?.items ?? []
+        // A network refresh can finish after navigation. Preserve the current
+        // destination and its reply draft instead of promoting the first story.
+        let activeIndex = items.firstIndex { $0.id == lastImpressionStoryId } ?? 0
+        if let item = items[safe: activeIndex] {
+            markActiveItem(item)
         }
+        return activeIndex
     }
 
     func applyPendingUploads(
@@ -96,7 +160,7 @@ final class StoryStackStore: ObservableObject {
         guard stack != nil || !pendingUploads.visibleUploads.isEmpty else {
             return
         }
-        guard let mergedStack = pendingUploads.storyStackByMergingPendingUploads(into: stack, account: account) else {
+        guard let mergedStack = pendingUploads.storyStackByMergingPendingUploads(into: sourceStack, account: account) else {
             return
         }
 
@@ -111,7 +175,7 @@ final class StoryStackStore: ObservableObject {
             previousIdentities: previousMediaIdentities,
             nextIdentities: nextMediaIdentities
         ) {
-            mediaEngine.prepare(stack: mergedStack, around: index, activeIdentity: nil)
+            prepareVisibleMedia(stack ?? mergedStack, around: index, mediaEngine: mediaEngine)
         }
     }
 
@@ -398,47 +462,6 @@ final class StoryStackStore: ObservableObject {
             self.error = error.localizedDescription
             UBEYEFeedback.error()
         }
-    }
-
-    func commitDelete(item: StoryStackItem, api: APIClient) async -> Bool {
-        guard !PendingStoryUploadStore.isPendingStoryId(item.id) else {
-            return false
-        }
-
-        isPerformingAction = true
-        defer { isPerformingAction = false }
-        do {
-            let _: BasicOkResponse = try await api.delete("/api/mobile/stories/\(item.id)", body: EmptyPayload())
-            api.invalidateStoryStacks(ids: [item.id, "my-story", stack?.id].compactMap { $0 })
-            api.invalidateMobileFeedCache()
-            NotificationCenter.default.post(name: .storyDidDelete, object: item.id)
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
-    }
-
-    func removeItemForUndo(_ itemID: String) {
-        guard let stack else {
-            return
-        }
-
-        self.stack = StoryStack(
-            id: stack.id,
-            creatorId: stack.creatorId,
-            creator: stack.creator,
-            handle: stack.handle,
-            avatarUrl: stack.avatarUrl,
-            items: stack.items.filter { $0.id != itemID }
-        )
-        storyReplies.removeValue(forKey: itemID)
-        storyViewerPages.removeValue(forKey: itemID)
-        viewerErrors.removeValue(forKey: itemID)
-    }
-
-    func restoreStackForUndo(_ restoredStack: StoryStack) {
-        stack = restoredStack
     }
 
     func report(item: StoryStackItem, reason: StoryReportReason, details: String?, api: APIClient) async -> Bool {

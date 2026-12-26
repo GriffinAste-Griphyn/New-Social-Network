@@ -5,6 +5,7 @@ import Foundation
 struct StoryUploadBatchProgress: Codable, Equatable {
     let id: String
     let totalCount: Int
+    var ownerScope: String? = nil
     var createdAt: Date = Date()
     var preparationFinished = false
     private(set) var preparedUploadIds: Set<String> = []

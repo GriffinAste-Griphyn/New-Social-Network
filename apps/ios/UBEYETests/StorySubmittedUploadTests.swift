@@ -4,6 +4,33 @@ import XCTest
 
 final class StorySubmittedUploadTests: XCTestCase {
     @MainActor
+    func testSingleUploadReleasesComposerAndLeavesNextDraftAlone() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try fixture(root)
+        let api = APIClient()
+        api.authToken = "fixture-account"
+        let store = PendingStoryUploadStore(storageRoot: root.appendingPathComponent("queue"), videoPreparer: { _, _, _ in
+            throw APIClientError.invalidResponse
+        })
+        let composer = StoryComposerStore()
+        composer.selectedMedia = .video(.init(url: source, source: .library))
+        let result = await composer.upload(api: api, pendingUploads: store) { pending in
+            XCTAssertFalse(composer.isUploading)
+            XCTAssertNil(composer.selectedMedia)
+            XCTAssertNil(composer.uploadStatus)
+            XCTAssertNotNil(store.upload(id: pending.id))
+            composer.caption = "Next story"
+            composer.uploadStatus = "Saving next story"
+        }
+        XCTAssertNil(result)
+        XCTAssertTrue(store.latestVisibleUpload?.isFailed == true)
+        XCTAssertEqual(composer.caption, "Next story")
+        XCTAssertEqual(composer.uploadStatus, "Saving next story")
+        XCTAssertNil(composer.error)
+    }
+
+    @MainActor
     func testRapidPersistenceAndRemovalDoNotRestoreDeletedUploads() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -119,8 +146,10 @@ final class StorySubmittedUploadTests: XCTestCase {
         })
         let composer = StoryComposerStore()
         var returnedToFeed = false
+        let api = APIClient()
+        api.authToken = "fixture-account"
         let success = await composer.uploadBatch(media: [.video(.init(url: source, source: .library)), .video(.init(url: second, source: .library))],
-            api: APIClient(), pendingUploads: store, onPendingBatchStarted: { returnedToFeed = true },
+            api: api, pendingUploads: store, onPendingBatchStarted: { returnedToFeed = true },
             onUploadRegistered: { _ in XCTFail("This fixture never reaches a provider") })
         XCTAssertTrue(success)
         XCTAssertTrue(returnedToFeed)

@@ -97,66 +97,6 @@ struct NotificationPreferencesResponse: Codable {
     let preferences: [NotificationPreference]
 }
 
-struct DailySummary: Codable, Equatable {
-    let poolDate: String
-    let status: String
-    let adsRequired: Int
-    let winnerCount: Int
-    let poolSharePercent: Int
-    let estimatedPoolCents: Int
-    let periodStartsAt: String
-    let periodEndsAt: String
-    let drawAt: String
-    let timeZone: String
-    let rolloverLabel: String
-    let drawLabel: String
-    let officialRulesUrl: String
-    let appleDisclaimer: String
-}
-
-struct DailyAd: Codable, Identifiable, Equatable {
-    let campaignId: String
-    let position: Int
-    let brandName: String
-    let videoUrl: URL
-    let thumbnailUrl: URL?
-    let destinationUrl: URL
-    let ctaText: String
-    let viewStatus: String?
-    let lastPositionMs: Int?
-    let durationMs: Int?
-
-    var id: String { "\(campaignId)-\(position)" }
-}
-
-struct DailySession: Codable, Equatable, Identifiable {
-    let id: String
-    let poolDate: String
-    let status: String
-    let currentAdIndex: Int
-    let currentPositionMs: Int
-    let ads: [DailyAd]
-}
-
-struct DailyEntry: Codable, Equatable {
-    let id: String
-    let poolDate: String
-    let status: String
-    let createdAt: String
-}
-
-struct DailyStatusResponse: Codable, Equatable {
-    let ok: Bool
-    let daily: DailySummary
-    let activeSession: DailySession?
-    let entry: DailyEntry?
-}
-
-struct DailyClickResponse: Codable {
-    let ok: Bool
-    let destinationUrl: URL
-}
-
 struct SessionPreview: Codable {
     let displayName: String
     let handle: String
@@ -185,6 +125,7 @@ struct StoryTextOverlay: Codable, Hashable, Identifiable {
 }
 
 struct StoryMediaRendition: Codable, Hashable {
+    var mediumUrl: URL? = nil
     let mediaUrl: URL
     let thumbnailUrl: URL?
     let placeholderUrl: URL?
@@ -212,7 +153,29 @@ struct QuotedStoryReply: Codable, Identifiable, Hashable {
     let message: String
 }
 
+struct StoryPosterDelivery: Codable, Hashable {
+    let thumbnailUrl: URL?
+    let cardUrl: URL?
+    let displayUrl: URL?
+    let expiresAt: String?
+
+    private enum CodingKeys: String, CodingKey { case thumbnailUrl, cardUrl, displayUrl, expiresAt }
+}
+
+extension StoryPosterDelivery {
+    init(from decoder: Decoder) throws {
+        // Optional acceleration metadata must never make the canonical feed fail
+        // to decode, including during mixed-version backend rollouts.
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        thumbnailUrl = try? values?.decode(URL.self, forKey: .thumbnailUrl)
+        cardUrl = try? values?.decode(URL.self, forKey: .cardUrl)
+        displayUrl = try? values?.decode(URL.self, forKey: .displayUrl)
+        expiresAt = try? values?.decode(String.self, forKey: .expiresAt)
+    }
+}
+
 struct StoryCard: Codable, Identifiable, Hashable {
+    var posterDelivery: StoryPosterDelivery? = nil
     let id: String
     let creator: String
     let handle: String
@@ -253,7 +216,11 @@ extension StoryCard {
         // Feed cards must stay thumbnail-first. Falling back to the playback
         // canvas for legacy image thumbnails multiplies network and decode work
         // during feed preheating; corrected framing belongs in the derivative.
-        return playbackThumbnailUrl ?? playbackMediaUrl
+        return StoryMediaURLPolicy.thumbnail(playbackThumbnailUrl ?? playbackMediaUrl)
+    }
+
+    var playbackMediumUrl: URL? {
+        assetKind == .image ? renditions?.playback.mediumUrl : nil
     }
 
     var playbackPlaceholderUrl: URL? {
@@ -294,6 +261,7 @@ extension StoryCard {
 }
 
 struct DiscoverTile: Codable, Identifiable, Hashable {
+    var posterDelivery: StoryPosterDelivery? = nil
     let id: String
     let assetKind: SocialAssetKind?
     let imageUrl: URL?
@@ -302,6 +270,10 @@ struct DiscoverTile: Codable, Identifiable, Hashable {
     let subtitle: String?
     let activeStoryId: String?
     let hasActiveStory: Bool?
+
+    var cardThumbnailUrl: URL? {
+        StoryMediaURLPolicy.card(thumbnailUrl ?? imageUrl)
+    }
 }
 
 struct SuggestedAccount: Codable, Identifiable, Hashable {
@@ -330,11 +302,28 @@ struct MyStorySummary: Codable, Hashable {
     let latestTextOverlays: [StoryTextOverlay]?
     let expiresSoonLabel: String?
     let items: [StoryCard]
+    // Compact startup includes a preview, while the viewer loads its full stack.
+    var hasMoreItems: Bool? = nil
+    var latestUploadedAt: String? = nil
 }
 
 extension MyStorySummary {
+    func removingStories(ids: Set<String>) -> MyStorySummary {
+        let remaining = items.filter { !ids.contains($0.id) }
+        let removedCount = items.count - remaining.count
+        guard removedCount > 0 else { return self }
+        let count = hasMoreItems == true ? max(0, liveCount - removedCount) : remaining.count
+        let latest = remaining.last
+        return MyStorySummary(owner: owner, hasActiveStory: count > 0, liveCount: count,
+            latestThumbnailUrl: latest?.cardThumbnailUrl, latestAssetKind: latest?.assetKind,
+            latestTextOverlays: latest?.textOverlays ?? [],
+            expiresSoonLabel: count > 0 ? expiresSoonLabel : nil, items: remaining,
+            hasMoreItems: hasMoreItems.map { _ in count > remaining.count },
+            latestUploadedAt: latest?.lastUploadedAt)
+    }
+
     var cardThumbnailUrl: URL? {
-        items.last?.cardThumbnailUrl ?? latestThumbnailUrl
+        items.last?.cardThumbnailUrl ?? StoryMediaURLPolicy.thumbnail(latestThumbnailUrl)
     }
 
     var cardTextOverlays: [StoryTextOverlay]? {
@@ -346,9 +335,11 @@ extension MyStorySummary {
 }
 
 struct MobileFeedPageResponse: Decodable {
+    var initialPlaybackDescriptors: [InitialPlaybackDescriptor]? = nil
     let ok: Bool
     let followingTimelineStories: [StoryCard]
     let nextCursor: String?
+    var mediaConfig: MobileMediaConfigResponse.Media? = nil
 }
 
 struct MobileFeedResponse: Codable {
@@ -362,6 +353,8 @@ struct MobileFeedResponse: Codable {
     let initialStoryStacks: [String: StoryStackResponse]?
     let suggestedAccounts: [SuggestedAccount]
     let myStory: MyStorySummary
+    var initialPlaybackDescriptors: [InitialPlaybackDescriptor]? = nil
+    var mediaConfig: MobileMediaConfigResponse.Media? = nil
 }
 
 extension MobileFeedResponse {
@@ -384,6 +377,7 @@ struct FollowProfilesResponse: Codable {
 struct DiscoverSearchResponse: Codable {
     let ok: Bool
     let profiles: [FollowingProfile]
+    let nextCursor: String?
 }
 
 struct CreatorStatsResponse: Codable {
@@ -521,6 +515,26 @@ struct StripeConnectStatusResponse: Codable {
     let earnings: CreatorStatsResponse.Earnings?
 }
 
+/// A scoped opening preview, never a complete stack or pagination result.
+struct InitialPlaybackDescriptor: Codable, Hashable {
+    let viewerId: String
+    let stackId: String
+    let owner: MyStorySummary.Owner
+    let item: StoryStackItem
+    let expiresAt: String
+
+    func isValid(viewerId: String, now: Date = Date()) -> Bool {
+        self.viewerId == viewerId && !stackId.isEmpty &&
+            StoryPlaybackURLPolicy.date(expiresAt).map { $0 > now } == true &&
+            (item.assetKind != .video || item.isPlayableVideo)
+    }
+
+    var story: StoryStack {
+        StoryStack(id: stackId, creatorId: owner.id, creator: owner.name,
+                   handle: owner.handle, avatarUrl: owner.imageUrl, items: [item])
+    }
+}
+
 struct StoryStackResponse: Codable {
     let ok: Bool
     let story: StoryStack
@@ -536,6 +550,7 @@ struct StoryStack: Codable, Identifiable, Hashable {
 }
 
 struct StoryStackItem: Codable, Identifiable, Hashable {
+    var posterDelivery: StoryPosterDelivery? = nil
     struct Stats: Codable, Hashable {
         let views: Int
         let uniqueViewers: Int
@@ -560,6 +575,9 @@ struct StoryStackItem: Codable, Identifiable, Hashable {
     let durationSeconds: Double?
     let captionVerticalPercent: Double?
     let stats: Stats?
+    var expiresAt: String? = nil
+    var adaptiveMediaUrl: URL? = nil
+    var playbackExpiresAt: String? = nil
 }
 
 extension StoryStackItem {
@@ -586,6 +604,10 @@ extension StoryStackItem {
 
     var playbackThumbnailUrl: URL? {
         activeVideoRendition?.thumbnailUrl ?? renditions?.playback.thumbnailUrl ?? thumbnailUrl
+    }
+
+    var playbackMediumUrl: URL? {
+        assetKind == .image ? renditions?.playback.mediumUrl : nil
     }
 
     var playbackPlaceholderUrl: URL? {
@@ -620,7 +642,9 @@ extension StoryStackItem {
             url: playbackMediaUrl,
             durationSeconds: durationSeconds,
             pixelWidth: activeVideoRendition?.width,
-            pixelHeight: activeVideoRendition?.height
+            pixelHeight: activeVideoRendition?.height,
+            adaptiveURL: adaptiveMediaUrl,
+            playbackExpiresAt: playbackExpiresAt.flatMap(StoryPlaybackURLPolicy.date)
         )
     }
 }
@@ -821,10 +845,11 @@ struct ImageUploadPart: Codable, Hashable {
     }
 }
 
-struct ImageUploadResponse: Codable {
+struct ImageUploadResponse: Codable, Hashable {
     let ok: Bool
     let storageProvider: String?
     let basePathname: String
+    var uploadSessionId: String? = nil
     let source: ImageUploadPart?
     let display: ImageUploadPart?
     let thumbnail: ImageUploadPart?

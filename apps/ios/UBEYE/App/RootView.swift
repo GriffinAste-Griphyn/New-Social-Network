@@ -35,6 +35,7 @@ private struct SessionRestoreView: View {
 
 struct MainTabView: View {
     @EnvironmentObject private var api: APIClient
+    @EnvironmentObject private var deletions: StoryDeletionStore
     @EnvironmentObject private var pendingStoryUploads: PendingStoryUploadStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -83,13 +84,16 @@ struct MainTabView: View {
             AppBottomBar(selectedTab: selectedTab, select: selectTab)
         }
         .overlay(alignment: .bottom) {
-            GlobalStoryUploadActivitySurface(
-                pendingUploads: pendingStoryUploads,
-                notice: storyUploadNotice,
-                onNeedsAttention: { upload in
-                    selectedUploadNeedingAttention = upload
+            VStack(spacing: 8) {
+                StoryDeletionNotice()
+                if selectedTab != .post {
+                    StoryUploadActivitySurface(
+                        pendingUploads: pendingStoryUploads,
+                        notice: storyUploadNotice,
+                        onNeedsAttention: { selectedUploadNeedingAttention = $0 }
+                    )
                 }
-            )
+            }
             .padding(.horizontal, UBEYEMetrics.screenInset)
             .padding(.bottom, UBEYEMetrics.bottomBarHeight + 12)
         }
@@ -150,6 +154,8 @@ struct MainTabView: View {
             guard phase == .active else {
                 return
             }
+            deletions.activate()
+            deletions.resume()
             Task {
                 await resumeInterruptedStoryUploads()
                 presentRecoveredStoryUploads()
@@ -157,6 +163,8 @@ struct MainTabView: View {
             }
         }
         .task {
+            deletions.activate()
+            deletions.resume()
             await PendingSocialActionQueue.shared.flush(api: api)
             await resumeInterruptedStoryUploads()
             if scenePhase == .active {
@@ -171,6 +179,7 @@ struct MainTabView: View {
         case .home:
             HomeView(
                 uploadedStoryRegistrations: storyUploadCoordinator.registrations,
+                onCreateStory: { selectTab(.post) },
                 onSearchTap: {
                     discoverSearchFocusRequest += 1
                     selectTab(.discover)
@@ -192,6 +201,7 @@ struct MainTabView: View {
         case .post:
             StoryComposerView(
                 isActive: selectedTab == .post,
+                onUploadNeedsAttention: { selectedUploadNeedingAttention = $0 },
                 quotedReply: pendingQuotedReply,
                 clearQuotedReply: {
                     pendingQuotedReply = nil
@@ -202,8 +212,7 @@ struct MainTabView: View {
                     storyUploadNotice.showPosting()
                 },
                 onUploadRegistered: { response in
-                    pendingQuotedReply = nil
-                    selectTab(.home)
+                    // The user may already be composing the next story.
                     storyUploadCoordinator.register(
                         response,
                         api: api,
@@ -249,7 +258,10 @@ struct MainTabView: View {
 
     private func presentRecoveredStoryUploads() {
         Task { @MainActor in
-            for response in await pendingStoryUploads.takeRecoveredCompletions() {
+            let session = api.mediaUploadSessionGeneration
+            let responses = await pendingStoryUploads.takeRecoveredCompletions(api: api)
+            guard session == api.mediaUploadSessionGeneration else { return }
+            for response in responses {
                 storyUploadCoordinator.register(
                     response,
                     api: api,
@@ -261,10 +273,12 @@ struct MainTabView: View {
     }
 
     private func retryPendingUpload(_ upload: PendingStoryUpload) {
+        let generation = api.mediaUploadSessionGeneration
         storyUploadNotice.showPosting()
         Task {
             do {
                 let response = try await pendingStoryUploads.retry(id: upload.id, api: api)
+                guard generation == api.mediaUploadSessionGeneration else { return }
                 storyUploadCoordinator.register(
                     response,
                     api: api,
@@ -387,7 +401,8 @@ enum StoryUploadActivityPolicy {
     }
 }
 
-private struct GlobalStoryUploadActivitySurface: View {
+struct StoryUploadActivitySurface: View {
+    var composerTitle: String? = nil
     @ObservedObject var pendingUploads: PendingStoryUploadStore
     @ObservedObject var notice: StoryUploadNoticeStore
     let onNeedsAttention: (PendingStoryUpload) -> Void
@@ -395,7 +410,7 @@ private struct GlobalStoryUploadActivitySurface: View {
     var body: some View {
         Group {
             if showsDebugFixture {
-                GlobalStoryUploadActivityCard(
+                activity(
                     title: "Uploading · 43%",
                     message: "You can keep using UBEYE or leave the app.",
                     systemImage: "arrow.up.circle.fill",
@@ -406,7 +421,7 @@ private struct GlobalStoryUploadActivitySurface: View {
                 )
             } else if let batch = pendingUploads.latestBatchSummary {
                 let failedUpload = batch.uploads.first(where: \.isFailed)
-                GlobalStoryUploadActivityCard(
+                activity(
                     title: batchTitle(batch),
                     message: batchMessage(batch),
                     systemImage: failedUpload == nil ? "arrow.up.circle.fill" : "exclamationmark.circle.fill",
@@ -424,7 +439,7 @@ private struct GlobalStoryUploadActivitySurface: View {
                     progress: upload.displayProgress,
                     errorMessage: upload.errorMessage
                 )
-                GlobalStoryUploadActivityCard(
+                activity(
                     title: presentation.title,
                     message: presentation.message,
                     systemImage: presentation.systemImage,
@@ -434,8 +449,8 @@ private struct GlobalStoryUploadActivitySurface: View {
                     action: presentation.needsAttention ? { onNeedsAttention(upload) } : nil
                 )
             } else if notice.state != nil {
-                GlobalStoryUploadActivityCard(
-                    title: notice.title,
+                activity(
+                    title: composerTitle != nil && notice.state == .posted ? "Story posted" : notice.title,
                     message: notice.message,
                     systemImage: notice.systemImage,
                     progress: notice.state == .posted ? 1 : nil,
@@ -443,10 +458,58 @@ private struct GlobalStoryUploadActivitySurface: View {
                     needsAttention: notice.isFailure,
                     action: nil
                 )
+            } else if let composerTitle {
+                pill(title: composerTitle, systemImage: "camera", processing: false)
             }
         }
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(composerTitle == nil ? .move(edge: .bottom).combined(with: .opacity) : .opacity)
         .animation(.snappy(duration: 0.24), value: activityIdentity)
+    }
+
+    @ViewBuilder
+    private func activity(
+        title: String, message: String, systemImage: String, progress: Double?,
+        showsIndeterminateProgress: Bool, needsAttention: Bool, action: (() -> Void)?
+    ) -> some View {
+        if composerTitle == nil {
+            GlobalStoryUploadActivityCard(
+                title: title, message: message, systemImage: systemImage, progress: progress,
+                showsIndeterminateProgress: showsIndeterminateProgress,
+                needsAttention: needsAttention, action: action
+            )
+        } else if let action {
+            Button(action: action) {
+                pill(title: "Tap to retry", systemImage: "exclamationmark.circle.fill", processing: false)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(UBEYEPressButtonStyle())
+            .accessibilityLabel(title)
+            .accessibilityHint("Show retry and remove options")
+        } else {
+            pill(title: title, systemImage: systemImage, processing: showsIndeterminateProgress)
+                .accessibilityHint(message)
+        }
+    }
+
+    private func pill(title: String, systemImage: String, processing: Bool) -> some View {
+        HStack(spacing: 7) {
+            if processing {
+                ProgressView().controlSize(.small).tint(.white)
+            } else {
+                Image(systemName: systemImage).accessibilityHidden(true)
+            }
+            Text(title)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .contentTransition(.numericText())
+        }
+        .font(UBEYETypography.secondary)
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .storyComposerPillChrome(backgroundOpacity: 0.42)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
     }
 
     private var activityIdentity: String {
@@ -513,18 +576,18 @@ private struct GlobalStoryUploadActivityCard: View {
         VStack(spacing: 9) {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 15, weight: .regular))
                     .foregroundStyle(.white)
                     .frame(width: 30, height: 30)
                     .background(needsAttention ? Color.orange : Color.ubeyeRed, in: Circle())
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 14, weight: .bold))
+                        .font(UBEYETypography.smallButton)
                         .foregroundStyle(Color.ubeyeInk)
                         .contentTransition(.numericText())
                     Text(message)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(2)
                 }
@@ -533,7 +596,7 @@ private struct GlobalStoryUploadActivityCard: View {
 
                 if needsAttention {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(Color.ubeyeMuted)
                 }
             }
@@ -554,9 +617,9 @@ private struct GlobalStoryUploadActivityCard: View {
         .background(.white.opacity(0.98), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.ubeyeBorder, lineWidth: 1)
+                .stroke(Color.ubeyeDivider, lineWidth: 0.5)
         )
-        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+        .shadow(color: .black.opacity(0.04), radius: 8, y: 3)
     }
 }
 
@@ -572,7 +635,7 @@ private struct ConnectivityBanner: View {
             isOffline ? "Offline · showing saved content" : "Back online",
             systemImage: isOffline ? "wifi.slash" : "wifi"
         )
-        .font(.system(size: 13, weight: .bold))
+        .font(UBEYETypography.smallButton)
         .foregroundStyle(.white)
         .padding(.horizontal, 14)
         .frame(minHeight: 38)
@@ -719,7 +782,7 @@ final class StoryUploadNoticeStore: ObservableObject {
         }
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else {
                 return
             }
@@ -830,7 +893,7 @@ struct AppBottomBar: View {
                         }
 
                         Image(systemName: tab.systemImage)
-                            .font(.system(size: iconFontSize(for: tab), weight: .semibold))
+                            .font(.system(size: iconFontSize(for: tab), weight: .regular))
                             .symbolVariant(selectedTab == tab && tab != .post ? .fill : .none)
                             .foregroundStyle(tab == .post ? .white : tabColor(for: tab))
                             .frame(width: iconFrameSize(for: tab), height: iconFrameSize(for: tab))
@@ -860,8 +923,8 @@ struct AppBottomBar: View {
         .background(.white.opacity(0.98))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.ubeyeBorder.opacity(0.9))
-                .frame(height: 1)
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
         }
     }
 

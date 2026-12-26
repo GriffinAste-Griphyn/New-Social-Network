@@ -66,7 +66,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
     func testDurableQueueGrowingAndFinishingPreparationDoesNotRenumberStories() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PendingStoryUploadStore(storageRoot: root)
+        let store = await scopedStore(storageRoot: root)
         store.beginBatch("batch", totalCount: 3)
         XCTAssertEqual(store.latestBatchSummary?.completedCount, 0)
         let first = try await stage(store, root: root, position: 1)
@@ -87,7 +87,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
         XCTAssertEqual(store.latestBatchSummary?.totalCount, 3)
         XCTAssertEqual(store.latestBatchSummary?.unavailableCount, 1)
         _ = await store.flushPersistence()
-        let restored = PendingStoryUploadStore(storageRoot: root)
+        let restored = await scopedStore(storageRoot: root)
         _ = await restored.flushPersistence()
         XCTAssertEqual(restored.latestBatchSummary?.completedCount, 0)
         XCTAssertEqual(restored.latestBatchSummary?.unavailableCount, 1)
@@ -98,7 +98,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
     func testRemovalAndMissingFileAfterRelaunchDoNotBecomeCompletions() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PendingStoryUploadStore(storageRoot: root)
+        let store = await scopedStore(storageRoot: root)
         store.beginBatch("batch", totalCount: 3)
         let first = try await stage(store, root: root, position: 1)
         let second = try await stage(store, root: root, position: 2)
@@ -109,7 +109,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
         XCTAssertEqual(store.latestBatchSummary?.unavailableCount, 1)
         try FileManager.default.removeItem(at: second.mediaFileURL)
         _ = await store.flushPersistence()
-        let restored = PendingStoryUploadStore(storageRoot: root)
+        let restored = await scopedStore(storageRoot: root)
         _ = await restored.flushPersistence()
         XCTAssertEqual(restored.latestBatchSummary?.completedCount, 0)
         XCTAssertEqual(restored.latestBatchSummary?.unavailableCount, 2)
@@ -120,7 +120,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
     func testConfirmedCompletionAndHighWaterProgressSurviveRelaunch() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PendingStoryUploadStore(storageRoot: root)
+        let store = await scopedStore(storageRoot: root)
         store.beginBatch("batch", totalCount: 3)
         let first = try await stage(store, root: root, position: 1)
         let second = try await stage(store, root: root, position: 2)
@@ -134,7 +134,7 @@ final class StoryUploadBatchProgressTests: XCTestCase {
         let completed = PendingStoryUploadManifest(uploads: [second], batches: ["batch": batch])
         try JSONEncoder().encode(completed).write(to: manifestURL, options: .atomic)
         _ = await store.flushPersistence()
-        let restored = PendingStoryUploadStore(storageRoot: root)
+        let restored = await scopedStore(storageRoot: root)
         _ = await restored.flushPersistence()
         let summary = try XCTUnwrap(restored.latestBatchSummary)
         XCTAssertEqual(summary.completedCount, 1)
@@ -148,12 +148,12 @@ final class StoryUploadBatchProgressTests: XCTestCase {
     func testLegacyArrayManifestMigratesWithoutInventingCompletions() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PendingStoryUploadStore(storageRoot: root)
+        let store = await scopedStore(storageRoot: root)
         let second = try await stage(store, root: root, position: 2)
         let manifestURL = root.appendingPathComponent("uploads.json")
         try JSONEncoder().encode([second]).write(to: manifestURL, options: .atomic)
         _ = await store.flushPersistence()
-        let restored = PendingStoryUploadStore(storageRoot: root)
+        let restored = await scopedStore(storageRoot: root)
         _ = await restored.flushPersistence()
         XCTAssertEqual(restored.uploads.first?.id, second.id)
         XCTAssertEqual(restored.latestBatchSummary?.completedCount, 0)
@@ -162,14 +162,24 @@ final class StoryUploadBatchProgressTests: XCTestCase {
     }
 
     @MainActor
-    func testAllPreparationFailuresRetireTheEmptyBatch() {
+    func testAllPreparationFailuresRetireTheEmptyBatch() async {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PendingStoryUploadStore(storageRoot: root)
+        let store = await scopedStore(storageRoot: root)
         store.beginBatch("batch", totalCount: 3)
         XCTAssertNotNil(store.latestBatchSummary)
         store.finishBatchPreparation("batch")
         XCTAssertNil(store.latestBatchSummary)
+    }
+
+    @MainActor
+    private func scopedStore(storageRoot: URL) async -> PendingStoryUploadStore {
+        let api = APIClient()
+        api.authToken = "batch-progress-owner"
+        let store = PendingStoryUploadStore(storageRoot: storageRoot)
+        store.activateSession(api: api)
+        await store.awaitRestoration()
+        return store
     }
 
     private func temporaryRoot() -> URL {

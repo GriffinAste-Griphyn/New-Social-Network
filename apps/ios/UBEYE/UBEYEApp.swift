@@ -15,6 +15,7 @@ struct UBEYEApp: App {
         let api = APIClient()
         let auth = AuthStore()
         let pendingStoryUploads = PendingStoryUploadStore()
+        pendingStoryUploads.activateSession(api: api)
         let push = PushNotificationStore()
         _api = StateObject(wrappedValue: api)
         _auth = StateObject(wrappedValue: auth)
@@ -39,6 +40,7 @@ struct UBEYEApp: App {
             }
         }
         AppDelegate.onStoryBackgroundTransferEvents = {
+            guard await pendingStoryUploads.awaitRestoration() else { return }
             await auth.restoreSession(api: api)
             guard auth.account != nil else {
                 return
@@ -52,6 +54,7 @@ struct UBEYEApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(api)
+                .environmentObject(api.storyDeletions)
                 .environmentObject(auth)
                 .environmentObject(mediaEngine)
                 .environmentObject(pendingStoryUploads)

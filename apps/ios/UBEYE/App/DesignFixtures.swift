@@ -131,6 +131,7 @@ enum DesignFixtures {
 }
 
 struct ExpoScreenHeader: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let eyebrow: String?
     let title: String
     let subtitle: String?
@@ -143,30 +144,31 @@ struct ExpoScreenHeader: View {
             if let onBack {
                 Button(action: onBack) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 18, weight: .bold))
-                        .frame(width: 38, height: 38)
+                        .font(.system(size: 19, weight: .regular))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                         .foregroundStyle(Color.ubeyeInk)
-                        .background(.white, in: Circle())
-                        .overlay(Circle().stroke(Color.ubeyeBorder, lineWidth: 1))
+
                 }
                 .buttonStyle(.plain)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 if let eyebrow {
-                    Text(eyebrow.uppercased())
-                        .font(.caption.weight(.bold))
+                    Text(eyebrow)
+                        .font(UBEYETypography.sectionTitle)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
                 Text(title)
-                    .font(.system(size: 28, weight: .bold))
-                    .lineLimit(2)
+                    .font(UBEYETypography.title)
+                    .accessibilityAddTraits(.isHeader)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .minimumScaleFactor(0.82)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.subheadline.weight(.medium))
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeMuted)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }
             }
 
@@ -180,33 +182,43 @@ struct ExpoScreenHeader: View {
     }
 }
 
-struct ExpoSegmentedControl: View {
-    let items: [String]
-    @Binding var selected: String
+struct ExpoSegmentedControl<Item: Hashable>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let items: [Item]
+    @Binding var selected: Item
+    var label: (Item) -> String = { String(describing: $0) }
 
     var body: some View {
-        HStack(spacing: 0) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 0))
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+
+        layout {
             ForEach(items, id: \.self) { item in
                 Button {
                     selected = item
                 } label: {
-                    Text(item)
-                        .font(.system(size: 13, weight: .semibold))
+                    Text(label(item))
+                        .font(UBEYETypography.smallButton)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 44)
                         .foregroundStyle(selected == item ? Color.ubeyeInk : Color.ubeyeMuted)
                         .background(selected == item ? .white : Color.clear)
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected == item ? .isSelected : [])
             }
         }
         .padding(3)
         .background(Color.ubeyeSubtle)
-        .clipShape(Capsule())
+        .clipShape(shape)
         .overlay(
-            Capsule()
-                .stroke(Color.ubeyeBorder.opacity(0.7), lineWidth: 1)
+            shape
+                .stroke(Color.ubeyeDivider, lineWidth: 0.5)
         )
     }
 }
@@ -222,26 +234,25 @@ struct ExpoMetricCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                 Spacer()
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 17, weight: .regular))
                         .frame(width: 30, height: 30)
                         .foregroundStyle(Color.ubeyeMuted)
-                        .background(Color.ubeyeSubtle, in: Circle())
                 }
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(UBEYETypography.metric)
                     .lineLimit(2)
                     .minimumScaleFactor(0.68)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.caption.weight(.medium))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(2)
                 }

@@ -20,6 +20,7 @@ final class CreatorStatsScreenStore: ObservableObject {
 }
 
 struct CreatorStatsDashboardView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
@@ -57,7 +58,8 @@ struct CreatorStatsDashboardView: View {
                     statsContent(stats)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
             .padding(.bottom, 24)
         }
         .navigationBarBackButtonHidden()
@@ -72,7 +74,9 @@ struct CreatorStatsDashboardView: View {
     }
 
     private var twoColumns: [GridItem] {
-        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
     }
 
     private var customDateRangeControls: some View {
@@ -80,10 +84,8 @@ struct CreatorStatsDashboardView: View {
             DatePicker("Start", selection: $startDate, displayedComponents: .date)
             DatePicker("End", selection: $endDate, in: startDate..., displayedComponents: .date)
         }
-        .font(.system(size: 15, weight: .semibold))
-        .padding(14)
-        .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeBorder, lineWidth: 1))
+        .font(UBEYETypography.body)
+        .creatorSection()
     }
 
     private func statsContent(_ stats: CreatorStatsResponse.Stats) -> some View {
@@ -99,15 +101,17 @@ struct CreatorStatsDashboardView: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Earnings and payouts")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(UBEYETypography.sectionTitle)
+                            .foregroundStyle(Color.ubeyeMuted)
+                            .accessibilityAddTraits(.isHeader)
                         Text("Story earnings by ledger status.")
-                            .font(.subheadline.weight(.medium))
+                            .font(UBEYETypography.secondary)
                             .foregroundStyle(Color.ubeyeMuted)
                     }
                     Spacer()
                     if let nextAvailableAt = stats.earnings.nextAvailableAt {
                         Text("Available \(shortDate(nextAvailableAt))")
-                            .font(.caption.weight(.bold))
+                            .font(UBEYETypography.caption)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(Color.ubeyeSubtle, in: Capsule())
@@ -121,8 +125,7 @@ struct CreatorStatsDashboardView: View {
                     ledgerMetric("Paid out", ubeyeCurrency(stats.earnings.paidCents), "Settled to Stripe", "creditcard")
                 }
             }
-            .padding(14)
-            .ubeyeCard()
+            .creatorSection()
         }
     }
 
@@ -130,20 +133,20 @@ struct CreatorStatsDashboardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                 Spacer()
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 13, weight: .regular))
                     .frame(width: 30, height: 30)
                     .foregroundStyle(Color.ubeyeMuted)
                     .background(Color.ubeyeSubtle, in: Circle())
             }
             Text(value)
-                .font(.system(size: 23, weight: .bold))
+                .font(UBEYETypography.metric)
                 .minimumScaleFactor(0.62)
             Text(subtitle)
-                .font(.caption.weight(.medium))
+                .font(UBEYETypography.caption)
                 .foregroundStyle(Color.ubeyeMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -194,6 +197,7 @@ struct CreatorStatsDashboardView: View {
 }
 
 struct EarningsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
@@ -222,7 +226,9 @@ struct EarningsView: View {
                     earningsContent(stats)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
         }
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
@@ -236,11 +242,17 @@ struct EarningsView: View {
     }
 
     private var twoColumns: [GridItem] {
-        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
     }
 
     private func earningsContent(_ stats: CreatorStatsResponse.Stats) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let headerLayout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline))
+
+        return VStack(alignment: .leading, spacing: 18) {
             LazyVGrid(columns: twoColumns, spacing: 10) {
                 ExpoMetricCard(title: "Available", value: ubeyeCurrency(stats.earnings.availableCents))
                 ExpoMetricCard(title: "Pending", value: ubeyeCurrency(stats.earnings.pendingCents))
@@ -249,16 +261,20 @@ struct EarningsView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline) {
+                headerLayout {
                     Text("Story ledger")
-                        .font(.system(size: 20, weight: .bold))
-                    Spacer()
+                        .font(UBEYETypography.sectionTitle)
+                        .foregroundStyle(Color.ubeyeMuted)
+                        .accessibilityAddTraits(.isHeader)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer()
+                    }
                     Text("\(ubeyeCurrency(stats.earnings.totalCents)) lifetime")
-                        .font(.caption.weight(.bold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
                 .padding(.bottom, 10)
-                Divider()
+                Rectangle().fill(Color.ubeyeDivider).frame(height: 0.5)
 
                 if stats.stories.isEmpty {
                     EmptyStateView(
@@ -271,40 +287,49 @@ struct EarningsView: View {
                     ForEach(stats.stories) { story in
                         earningsStoryRow(story)
                         if story.id != stats.stories.last?.id {
-                            Divider().padding(.leading, 68)
+                            Rectangle().fill(Color.ubeyeDivider).frame(height: 0.5)
+                                .padding(.leading, dynamicTypeSize.isAccessibilitySize ? 0 : 68)
                         }
                     }
                 }
             }
-            .padding(14)
-            .ubeyeCard()
+            .creatorSection()
         }
     }
 
     private func earningsStoryRow(_ story: CreatorStatsResponse.Stats.Story) -> some View {
-        HStack(spacing: 14) {
-            ExpoStoryImage(url: story.thumbnailUrl ?? story.mediaUrl)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 14))
+
+        return layout {
+            ExpoStoryImage(url: StoryMediaURLPolicy.thumbnail(story.thumbnailUrl ?? story.mediaUrl))
                 .frame(width: 54, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(storyTitle(story))
-                    .font(.system(size: 16, weight: .bold))
-                    .lineLimit(1)
+                    .font(UBEYETypography.rowTitle)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("\(formattedStoryDate(story.createdAt)) · \(story.views.formatted(.number)) views")
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
             }
 
-            Spacer()
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer()
+            }
 
-            VStack(alignment: .trailing, spacing: 5) {
+            VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 5) {
                 Text(ubeyeCurrency(story.earningsCents))
-                    .font(.system(size: 15, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                 Text("\(ubeyeCurrency(story.paidEarningsCents)) paid")
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 16)
     }
 
@@ -323,6 +348,7 @@ struct EarningsView: View {
 }
 
 struct PayoutsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.openURL) private var openURL
@@ -352,7 +378,9 @@ struct PayoutsView: View {
                     payoutsContent(stripe)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
         }
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
@@ -366,7 +394,9 @@ struct PayoutsView: View {
     }
 
     private var twoColumns: [GridItem] {
-        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
     }
 
     private func payoutsContent(_ stripe: StripeConnectStatusResponse) -> some View {
@@ -378,12 +408,12 @@ struct PayoutsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Payout account")
-                        .font(.caption.weight(.semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                     Text(hasConnectedAccount ? "Connected" : "Set up on web")
-                        .font(.system(size: 28, weight: .bold))
+                        .font(UBEYETypography.metric)
                     Text("Manage Stripe payout setup from ubeye.ai/creator/payouts on desktop.")
-                        .font(.subheadline.weight(.medium))
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
                 Spacer()
@@ -391,8 +421,7 @@ struct PayoutsView: View {
                     .fill(Color.ubeyeYellow)
                     .frame(width: 24, height: 24)
             }
-            .padding(16)
-            .ubeyeCard()
+            .creatorSection()
 
             LazyVGrid(columns: twoColumns, spacing: 10) {
                 ExpoMetricCard(title: "Available", value: ubeyeCurrency(earnings?.availableCents))
@@ -403,13 +432,12 @@ struct PayoutsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Label("Payout setup is managed on web.", systemImage: "desktopcomputer")
-                    .font(.subheadline.weight(.bold))
+                    .font(UBEYETypography.rowTitle)
                 Text(hasConnectedAccount ? "Your connected account status is saved. UBEYE reviews approved earnings before settlement." : "Go to ubeye.ai/creator/payouts on desktop to connect Stripe.")
-                    .font(.subheadline)
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeMuted)
             }
-            .padding(14)
-            .ubeyeCard()
+            .creatorSection()
         }
     }
 }
@@ -471,15 +499,16 @@ struct FollowersView: View {
                         ForEach(displayedProfiles) { profile in
                             followerRow(profile)
                             if profile.id != displayedProfiles.last?.id {
-                                Divider().padding(.leading, 76)
+                                Rectangle().fill(Color.ubeyeDivider).frame(height: 0.5).padding(.leading, 60)
                             }
                         }
                     }
-                    .padding(.vertical, 8)
-                    .ubeyeCard()
+                    .padding(.vertical, 4)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
         }
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .navigationBar)
@@ -501,20 +530,18 @@ struct FollowersView: View {
             RemoteAvatar(url: profile.imageUrl, size: 48, name: profile.name)
             VStack(alignment: .leading, spacing: 3) {
                 Text(profile.name)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                 Text("@\(profile.handle)")
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
             }
             Spacer()
             Text(selected == "Followers" ? "Follower" : "Following")
-                .font(.system(size: 13, weight: .bold))
-                .frame(width: 96, height: 38)
-                .foregroundStyle(Color.ubeyeInk)
-                .background(Color.ubeyeSubtle, in: Capsule())
+                .font(UBEYETypography.caption)
+                .foregroundStyle(Color.ubeyeMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
     }
 }
 
@@ -565,6 +592,7 @@ final class MyStoryStatsStore: ObservableObject {
 }
 
 struct MyStoryStatsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
@@ -601,7 +629,8 @@ struct MyStoryStatsView: View {
                     selectedStoryContent(stats)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
             .padding(.bottom, 24)
         }
         .navigationBarBackButtonHidden()
@@ -656,34 +685,45 @@ struct MyStoryStatsView: View {
     }
 
     private func storyPager(_ stories: [CreatorStatsResponse.Stats.Story]) -> some View {
-        HStack(spacing: 12) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 12))
+
+        return layout {
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     selectedIndex = max(0, selectedIndex - 1)
                 }
             } label: {
                 Label("Previous", systemImage: "chevron.left")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(width: 120, height: 46)
+                    .font(UBEYETypography.button)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minWidth: 88, maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 46)
                     .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeBorder, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeDivider, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .disabled(selectedIndex == 0)
             .opacity(selectedIndex == 0 ? 0.45 : 1)
 
-            Spacer()
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer()
+            }
 
             VStack(spacing: 2) {
                 Text("\(selectedIndex + 1)/\(stories.count)")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                     .foregroundStyle(Color.ubeyeInk)
                 Text("Swipe")
-                    .font(.caption2.weight(.bold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
             }
 
-            Spacer()
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer()
+            }
 
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -691,10 +731,13 @@ struct MyStoryStatsView: View {
                 }
             } label: {
                 Label("Next", systemImage: "chevron.right")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(width: 120, height: 46)
+                    .font(UBEYETypography.button)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minWidth: 88, maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 46)
                     .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeBorder, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeDivider, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .disabled(selectedIndex == stories.count - 1)
@@ -703,23 +746,25 @@ struct MyStoryStatsView: View {
     }
 
     private func storySummary(story: CreatorStatsResponse.Stats.Story, stats: CreatorStatsResponse.Stats) -> some View {
-        HStack(spacing: 10) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+            : AnyLayout(HStackLayout(spacing: 10))
+
+        return layout {
             summaryPill(title: "Stories", value: "\(stats.totalStories)")
             summaryPill(title: "Live", value: "\(stats.liveStories)")
             summaryPill(title: "All views", value: abbreviatedNumber(stats.totalViews))
         }
-        .padding(12)
-        .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.ubeyeBorder, lineWidth: 1))
+        .padding(.vertical, 12)
     }
 
     private func summaryPill(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.bold))
+            Text(title)
+                .font(UBEYETypography.caption)
                 .foregroundStyle(Color.ubeyeMuted)
             Text(value)
-                .font(.system(size: 18, weight: .bold))
+                .font(UBEYETypography.rowTitle)
                 .foregroundStyle(Color.ubeyeInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -732,58 +777,60 @@ struct MyStoryStatsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Individual stats")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(UBEYETypography.sectionTitle)
+                        .foregroundStyle(Color.ubeyeMuted)
+                        .accessibilityAddTraits(.isHeader)
                     Text("\(story.status.lowercased()) · \(formattedStoryDate(story.createdAt))")
-                        .font(.subheadline.weight(.medium))
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeMuted)
                 }
                 Spacer()
-                Text(story.assetKind.rawValue.uppercased())
-                    .font(.caption.weight(.bold))
+                Text(story.assetKind.rawValue.capitalized)
+                    .font(UBEYETypography.caption)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .foregroundStyle(Color.ubeyeMuted)
                     .background(Color.ubeyeSubtle, in: Capsule())
             }
 
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
+            LazyVGrid(columns: dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible())] : [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
                 ExpoMetricCard(
-                    title: "VIEWS",
+                    title: "Views",
                     value: formattedNumber(story.views),
                     subtitle: "\(formattedNumber(story.uniqueViewers)) unique",
                     systemImage: "eye",
                     background: Color.ubeyeSubtle
                 )
                 ExpoMetricCard(
-                    title: "COMPLETION",
+                    title: "Completion",
                     value: "\(story.completionRate)%",
                     subtitle: "\(formattedNumber(story.completedViews)) complete",
                     systemImage: "chart.xyaxis.line",
                     background: Color.ubeyeSubtle
                 )
                 ExpoMetricCard(
-                    title: "REPLIES",
+                    title: "Replies",
                     value: formattedNumber(story.replies),
                     subtitle: "\(formattedNumber(story.comments)) comments",
                     systemImage: "ellipsis.message",
                     background: Color.ubeyeSubtle
                 )
                 ExpoMetricCard(
-                    title: "EARNED",
+                    title: "Earned",
                     value: ubeyeCurrency(story.earningsCents),
                     subtitle: "\(ubeyeCurrency(story.paidEarningsCents)) paid",
                     systemImage: "dollarsign",
                     background: Color.ubeyeSubtle
                 )
                 ExpoMetricCard(
-                    title: "AVG WATCH",
+                    title: "Avg watch",
                     value: "\(story.averageViewedSeconds.formatted(.number.precision(.fractionLength(1))))s",
                     subtitle: "per view",
                     systemImage: "timer",
                     background: Color.ubeyeSubtle
                 )
                 ExpoMetricCard(
-                    title: "PENDING",
+                    title: "Pending",
                     value: ubeyeCurrency(story.pendingEarningsCents),
                     subtitle: "earnings review",
                     systemImage: "hourglass",
@@ -791,8 +838,7 @@ struct MyStoryStatsView: View {
                 )
             }
         }
-        .padding(14)
-        .ubeyeCard()
+        .creatorSection()
     }
 
     private func storyComments(story: CreatorStatsResponse.Stats.Story) -> some View {
@@ -802,10 +848,12 @@ struct MyStoryStatsView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Story comments")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(UBEYETypography.sectionTitle)
+                    .foregroundStyle(Color.ubeyeMuted)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Text(formattedNumber(commentCount))
-                    .font(.caption.weight(.bold))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
@@ -815,33 +863,38 @@ struct MyStoryStatsView: View {
             if comments.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "bubble.left")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.system(size: 18, weight: .regular))
                         .frame(width: 34, height: 34)
                         .foregroundStyle(Color.ubeyeMuted)
                         .background(Color.ubeyeSubtle, in: Circle())
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text("No comments yet")
-                            .font(.subheadline.weight(.bold))
+                            .font(UBEYETypography.rowTitle)
                             .foregroundStyle(Color.ubeyeInk)
                         Text("Comments for this story will appear here.")
-                            .font(.caption.weight(.medium))
+                            .font(UBEYETypography.caption)
                             .foregroundStyle(Color.ubeyeMuted)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(Color.ubeyeSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.vertical, 12)
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: 0) {
                     ForEach(comments) { comment in
                         MyStoryStatsCommentRow(comment: comment)
+                        if comment.id != comments.last?.id {
+                            Rectangle()
+                                .fill(Color.ubeyeDivider)
+                                .frame(height: 0.5)
+                                .padding(.leading, 50)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .ubeyeCard()
+        .creatorSection()
     }
 
     private func formattedStoryDate(_ value: String) -> String {
@@ -902,7 +955,7 @@ private struct MyStoryStatsMediaCard: View {
 
             if story.assetKind == .video {
                 Image(systemName: "play.fill")
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.system(size: 22, weight: .medium))
                     .frame(width: 58, height: 58)
                     .foregroundStyle(.white)
                     .background(.black.opacity(0.32), in: Circle())
@@ -912,11 +965,11 @@ private struct MyStoryStatsMediaCard: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(storyTitle)
-                    .font(.system(size: 28, weight: .bold))
+                    .font(UBEYETypography.title)
                     .lineLimit(2)
                     .minimumScaleFactor(0.82)
                 Text(formattedDate)
-                    .font(.subheadline.weight(.bold))
+                    .font(UBEYETypography.rowTitle)
             }
             .foregroundStyle(.white)
             .padding(24)
@@ -928,14 +981,13 @@ private struct MyStoryStatsMediaCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(.white.opacity(0.86), lineWidth: 1.5)
         )
-        .shadow(color: .black.opacity(isActive ? 0.32 : 0.16), radius: isActive ? 30 : 16, x: 0, y: isActive ? 22 : 10)
-        .shadow(color: .black.opacity(isActive ? 0.12 : 0.06), radius: 8, x: 0, y: 3)
+        .shadow(color: .black.opacity(isActive ? 0.10 : 0.05), radius: isActive ? 12 : 6, x: 0, y: isActive ? 6 : 3)
         .padding(.vertical, 10)
     }
 
     private var statusBadge: some View {
-        Text(story.status.uppercased())
-            .font(.caption.weight(.bold))
+        Text(story.status.capitalized)
+            .font(UBEYETypography.caption)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .foregroundStyle(.white)
@@ -999,7 +1051,7 @@ private struct MyStoryStatsSidePreview: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(.white.opacity(0.7), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 12)
+        .shadow(color: .black.opacity(0.08), radius: 8, x: 0, y: 4)
         .scaleEffect(0.94)
         .opacity(0.78)
         .offset(x: side == .left ? -164 : 164, y: 8)
@@ -1016,22 +1068,22 @@ private struct MyStoryStatsCommentRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(comment.actor.name)
-                        .font(.subheadline.weight(.bold))
+                        .font(UBEYETypography.rowTitle)
                         .foregroundStyle(Color.ubeyeInk)
                         .lineLimit(1)
                     Text("@\(comment.actor.handle)")
-                        .font(.caption.weight(.semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     Text(myStoryStatsCommentTime(comment.createdAt))
-                        .font(.caption2.weight(.bold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(1)
                 }
 
                 Text(commentText)
-                    .font(.subheadline)
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeInk)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -1048,8 +1100,7 @@ private struct MyStoryStatsCommentRow: View {
                 }
             }
         }
-        .padding(12)
-        .background(Color.ubeyeSubtle.opacity(0.68), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.vertical, 12)
     }
 
     private var commentText: String {
@@ -1086,8 +1137,8 @@ struct CreatorDetailUnavailableView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 18, weight: .bold))
-                        .frame(width: 42, height: 42)
+                        .font(.system(size: 18, weight: .regular))
+                        .frame(width: 44, height: 44)
                         .foregroundStyle(.white)
                         .background(Color.black.opacity(0.25), in: Circle())
                 }
@@ -1096,16 +1147,16 @@ struct CreatorDetailUnavailableView: View {
                 Spacer()
 
                 Image(systemName: "bell")
-                    .font(.system(size: 18, weight: .bold))
-                    .frame(width: 42, height: 42)
+                    .font(.system(size: 18, weight: .regular))
+                    .frame(width: 44, height: 44)
                     .background(Color.black.opacity(0.25), in: Circle())
                 Image(systemName: "arrowshape.turn.up.right")
-                    .font(.system(size: 18, weight: .bold))
-                    .frame(width: 42, height: 42)
+                    .font(.system(size: 18, weight: .regular))
+                    .frame(width: 44, height: 44)
                     .background(Color.black.opacity(0.25), in: Circle())
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .bold))
-                    .frame(width: 42, height: 42)
+                    .font(.system(size: 18, weight: .regular))
+                    .frame(width: 44, height: 44)
                     .background(Color.black.opacity(0.25), in: Circle())
             }
             .padding(16)
@@ -1113,12 +1164,25 @@ struct CreatorDetailUnavailableView: View {
 
             Spacer()
             Text("Creator unavailable")
-                .font(.system(size: 20, weight: .bold))
+                .font(UBEYETypography.title)
             Spacer()
         }
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.ubeyeNavy.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+private extension View {
+    func creatorSection() -> some View {
+        padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.ubeyeDivider)
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+            }
     }
 }

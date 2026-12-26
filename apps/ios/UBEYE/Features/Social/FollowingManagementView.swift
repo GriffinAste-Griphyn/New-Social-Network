@@ -5,6 +5,7 @@ extension Notification.Name {
     static let storyUploadDidRegister = Notification.Name("ubeye.storyUploadDidRegister")
     static let storyUploadDidComplete = Notification.Name("ubeye.storyUploadDidComplete")
     static let storyDidDelete = Notification.Name("ubeye.storyDidDelete")
+    static let storyAvailabilityDidChange = Notification.Name("ubeye.storyAvailabilityDidChange")
 }
 
 @MainActor
@@ -122,19 +123,19 @@ struct FollowingManagementView: View {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .bold))
-                    .frame(width: 38, height: 38)
+                    .font(.system(size: 17, weight: .regular))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                     .foregroundStyle(Color.ubeyeInk)
-                    .background(Color.ubeyeSubtle, in: Circle())
             }
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Manage")
-                    .font(.system(size: 30, weight: .bold))
+                    .font(UBEYETypography.title)
                     .foregroundStyle(Color.ubeyeInk)
                 Text("Following queue")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeMuted)
             }
 
@@ -143,12 +144,11 @@ struct FollowingManagementView: View {
     }
 
     private var tabs: some View {
-        Picker("Follow list", selection: $selectedTab) {
-            ForEach(FollowManagementTab.allCases) { tab in
-                Text(tab.label(count: count(for: tab))).tag(tab)
-            }
+        ExpoSegmentedControl(items: FollowManagementTab.allCases, selected: $selectedTab) { tab in
+            tab.label(count: count(for: tab))
         }
-        .pickerStyle(.segmented)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Follow list")
     }
 
     @ViewBuilder
@@ -249,11 +249,11 @@ private struct FollowManagementRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(profile.name)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                     .foregroundStyle(Color.ubeyeInk)
                     .lineLimit(1)
                 Text("@\(profile.handle)")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeMuted)
                     .lineLimit(1)
             }
@@ -270,10 +270,10 @@ private struct FollowManagementRow: View {
                         }
                         Text(isRemoving ? "Removing" : "Remove")
                     }
-                    .font(.system(size: 13, weight: .bold))
+                    .font(UBEYETypography.smallButton)
                     .foregroundStyle(Color.ubeyeInk)
                     .padding(.horizontal, 12)
-                    .frame(height: 34)
+                    .frame(minHeight: 44)
                     .background(Color.ubeyeSubtle, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -281,10 +281,12 @@ private struct FollowManagementRow: View {
             }
         }
         .padding(12)
-        .background(.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.ubeyeBorder, lineWidth: 1)
-        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
+                .padding(.leading, 74)
+                .accessibilityHidden(true)
+        }
     }
 }

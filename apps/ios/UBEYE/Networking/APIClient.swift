@@ -7,6 +7,7 @@ enum APIClientError: LocalizedError {
     case invalidBaseURL
     case invalidResponse
     case server(String, Int)
+    case uploadResponse(String, Int, TimeInterval?)
     case missingAuth
 
     var errorDescription: String? {
@@ -15,7 +16,7 @@ enum APIClientError: LocalizedError {
             return "The API URL is invalid."
         case .invalidResponse:
             return "The server did not return a valid response."
-        case .server(let message, _):
+        case .server(let message, _), .uploadResponse(let message, _, _):
             return message
         case .missingAuth:
             return "Sign in before continuing."
@@ -24,11 +25,43 @@ enum APIClientError: LocalizedError {
 
     var statusCode: Int? {
         switch self {
-        case .server(_, let statusCode):
+        case .server(_, let statusCode), .uploadResponse(_, let statusCode, _):
             return statusCode
         default:
             return nil
         }
+    }
+}
+
+enum MediaUploadRetryPolicy {
+    static func isRetryable(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let code = (error as? APIClientError)?.statusCode, code > 0 {
+            return [408, 409, 412, 423, 425, 429].contains(code) || (500...599).contains(code)
+        }
+        if let urlError = error as? URLError {
+            return [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                    .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(urlError.code)
+        }
+        return false
+    }
+
+    static func retryAfter(_ value: String?, now: Date = Date()) -> TimeInterval? {
+        guard let value else { return nil }
+        if let seconds = Double(value), seconds.isFinite, seconds >= 0 { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
+    }
+
+    static func delay(attempt: Int, error: Error, jitter: Double = Double.random(in: 0...1)) -> TimeInterval {
+        let backoff = min(30, pow(2, Double(max(0, min(attempt - 1, 5))))) * (0.5 + min(1, max(0, jitter)) * 0.5)
+        if case .uploadResponse(_, _, let retryAfter) = error as? APIClientError {
+            return max(backoff, retryAfter ?? 0)
+        }
+        return backoff
     }
 }
 
@@ -68,6 +101,10 @@ private struct BlobMultipartCompleteResponse: Decodable {}
 
 @MainActor
 final class APIClient: ObservableObject {
+    private(set) var mediaUploadSessionGeneration = UUID()
+    static let mediaUploadSessionDidChange = Notification.Name("UBEYE.mediaUploadSessionDidChange")
+    lazy var storyDeletions = StoryDeletionStore(api: self)
+
     private var freshTusStarts = Set<URL>()
     typealias TusChunkUploader = (URLRequest, URL) async throws -> (Data, URLResponse)
     typealias BlobDataUploader = (URLRequest, Data) async throws -> (Data, URLResponse)
@@ -75,11 +112,24 @@ final class APIClient: ObservableObject {
     @Published var baseURLString: String {
         didSet {
             UserDefaults.standard.set(baseURLString, forKey: Self.baseURLKey)
+            if oldValue != baseURLString {
+                mediaUploadSessionGeneration = UUID()
+                NotificationCenter.default.post(name: Self.mediaUploadSessionDidChange, object: self)
+                invalidateStoryStackScope(); activateMediaCacheScope(); activateMediaConfigScope()
+            }
         }
     }
 
     // Set by AuthStore from the authenticated account; never persisted as plaintext here.
-    var accountIdentifier: String?
+    var accountIdentifier: String? {
+        didSet {
+            if oldValue != accountIdentifier {
+                mediaUploadSessionGeneration = UUID()
+                NotificationCenter.default.post(name: Self.mediaUploadSessionDidChange, object: self)
+                invalidateStoryStackScope(); activateMediaCacheScope(); activateMediaConfigScope()
+            }
+        }
+    }
     var accountScope: String? {
         guard let authToken, !authToken.isEmpty else { return nil }
         let identity = accountIdentifier ?? authToken
@@ -92,9 +142,12 @@ final class APIClient: ObservableObject {
             guard oldValue != authToken else {
                 return
             }
-            storyStackCache.removeAll()
-            storyStackFetches.removeAll()
-            storyStackRefreshedAt.removeAll()
+            mediaUploadSessionGeneration = UUID()
+            NotificationCenter.default.post(name: Self.mediaUploadSessionDidChange, object: self)
+            invalidateStoryStackScope()
+            activateMediaCacheScope()
+            activateMediaConfigScope()
+            storyDeletions.activate()
         }
     }
 
@@ -110,34 +163,81 @@ final class APIClient: ObservableObject {
     private let session: URLSession
     private let transport: APITransport
     private let tusChunkUploader: TusChunkUploader?
+    private let backgroundTusTransport: BackgroundTusUploadTransport
     private let foregroundBlobFileUploader: (URLRequest, URL, (@Sendable () -> Void)?) async throws -> (Data, URLResponse)
     private let foregroundBlobDataUploader: (URLRequest, Data, (@Sendable () -> Void)?) async throws -> (Data, URLResponse)
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
-    private let responseCache = MobileResponseDiskCache()
+    private let responseCache: MobileResponseDiskCache
+    private let feedRepository = MobileFeedRepository()
+    private static var feedDiskRevisionSerial: UInt64 = 0
+    private var feedDiskRevision: UInt64 = 0
+    private var feedTransportRevision: UInt64 = 0
+    private var openingDescriptors: [String: InitialPlaybackDescriptor] = [:]
+    private var openingDescriptorOrder: [String] = []
+    private var openingDescriptorViewerId: String?
+    private static let maximumOpeningDescriptorsPerResponse = 6
+    private static let maximumRetainedOpeningDescriptors = 24
     private var storyStackCache: [String: StoryStackResponse] = [:]
     private var storyStackFetches: [String: Task<StoryStackResponse, Error>] = [:]
+    private var storyStackFetchIDs: [String: UUID] = [:]
+    private var touchStackOwners: [String: UUID] = [:]
+
+    struct TouchedStoryStackRequest {
+        let storyId: String
+        let owner: UUID?
+        let task: Task<StoryStackResponse, Error>
+    }
     private var storyStackRefreshedAt: [String: Date] = [:]
+    private var storyStackScopeGeneration = UUID()
+    private struct StoryStackRequestRevision: Equatable {
+        let scope: UUID
+        let value: UInt64
+    }
+    private struct StoryStackInvalidations {
+        var minimum: UInt64 = 0
+        var stories: [String: UInt64] = [:]
+    }
+    private static var storyStackInvalidationSerial: UInt64 = 0
+    // Share invalidation epochs across API instances and account reactivation.
+    // The process begins at zero, preserving valid persisted launch caches.
+    private static var storyStackInvalidations: [String: StoryStackInvalidations] = [:]
     private let feedDiskCacheMaxAge: TimeInterval = 30 * 60
     private let storyStackDiskCacheMaxAge: TimeInterval = 30 * 60
     private let storyStackRefreshCooldown: TimeInterval = 60
     private let mediaConfigRefreshCooldown: TimeInterval = 5 * 60
     private var mediaConfigRefreshedAt: Date?
+    private let mediaControlConfig: MediaControlConfig
+    private let mediaConfigBuild: String
+    private var mediaConfigScopeGeneration = UUID()
+    private var mediaConfigRevision: UInt64 = 0
+    private var mediaConfigFetch: (id: UUID, task: Task<Void, Never>)?
+    private var mediaConfigRetryTask: Task<Void, Never>?
+    private var mediaConfigRetryAt: Date?
+    private var mediaConfigFailures = 0
 
     init(
         session: URLSession = .shared,
         tusChunkUploader: TusChunkUploader? = nil,
+        backgroundTusTransport: BackgroundTusUploadTransport = .shared,
         blobMultipartThresholdBytes: Int64? = nil,
         blobMultipartPartBytes: Int64? = nil,
-        blobMultipartConcurrency: Int? = nil
+        blobMultipartConcurrency: Int? = nil,
+        mediaControlConfig: MediaControlConfig = .shared,
+        mediaConfigBuild: String? = nil,
+        responseCache: MobileResponseDiskCache = .shared
     ) {
         MediaPreheater.configureURLCache()
         self.session = session
         self.transport = APITransport(session: session)
+        self.mediaControlConfig = mediaControlConfig
+        self.responseCache = responseCache
+        self.mediaConfigBuild = mediaConfigBuild ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "unknown"
         blobMultipartThresholdOverride = blobMultipartThresholdBytes
         blobMultipartPartSizeOverride = blobMultipartPartBytes
         blobMultipartConcurrencyOverride = blobMultipartConcurrency
         self.tusChunkUploader = tusChunkUploader
+        self.backgroundTusTransport = backgroundTusTransport
         if let tusChunkUploader {
             // Tests and specialized callers can keep injecting a deterministic
             // transport. Production Blob uploads use the foreground session below.
@@ -200,12 +300,74 @@ final class APIClient: ObservableObject {
         #endif
         decoder = JSONDecoder()
         encoder = JSONEncoder()
+        activateMediaCacheScope()
+        activateMediaConfigScope()
         MediaPerformance.configureUpload { [weak self] events in
             guard let self else {
                 return
             }
 
             try await self.uploadPerformanceEvents(events)
+        }
+    }
+
+    private static func nextFeedDiskRevision() -> UInt64 {
+        feedDiskRevisionSerial &+= 1
+        return feedDiskRevisionSerial
+    }
+
+    private func invalidateSharedFeed() {
+        feedDiskRevision = Self.nextFeedDiskRevision()
+        feedTransportRevision &+= 1
+        feedRepository.invalidate()
+        openingDescriptors.removeAll()
+        openingDescriptorOrder.removeAll()
+        openingDescriptorViewerId = nil
+    }
+
+    private func invalidateStoryStackScope() {
+        invalidateSharedFeed()
+        storyStackScopeGeneration = UUID()
+        for task in storyStackFetches.values { task.cancel() }
+        storyStackCache.removeAll()
+        storyStackFetches.removeAll()
+        storyStackFetchIDs.removeAll()
+        touchStackOwners.removeAll()
+        storyStackRefreshedAt.removeAll()
+    }
+
+    private func storyStackRequestRevision(for id: String) -> StoryStackRequestRevision {
+        let state = Self.storyStackInvalidations[cacheNamespace ?? ""] ?? StoryStackInvalidations()
+        return StoryStackRequestRevision(scope: storyStackScopeGeneration,
+            value: max(state.minimum, state.stories[id] ?? 0))
+    }
+
+    @discardableResult
+    private func advanceStoryStackInvalidation(ids: [String]) -> UInt64 {
+        Self.storyStackInvalidationSerial &+= 1
+        let revision = Self.storyStackInvalidationSerial
+        let namespace = cacheNamespace ?? ""
+        var state = Self.storyStackInvalidations[namespace] ?? StoryStackInvalidations()
+        if ids.isEmpty {
+            state.minimum = revision
+            state.stories.removeAll()
+        } else {
+            for id in ids { state.stories[id] = revision }
+        }
+        Self.storyStackInvalidations[namespace] = state
+        return revision
+    }
+
+    private var mediaCacheNamespace: String {
+        let identity = accountIdentifier ?? authToken ?? "anonymous"
+        return SHA256.hash(data: Data("\(baseURLString)|\(identity)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func activateMediaCacheScope() {
+        let namespace = mediaCacheNamespace
+        if MediaCacheScope.shared.activate(namespace) {
+            MediaImageCache.shared.activate(namespace: namespace)
         }
     }
 
@@ -240,6 +402,7 @@ final class APIClient: ObservableObject {
     }
 
     func cachedMobileFeed(allowExpired: Bool = false) async -> MobileFeedResponse? {
+        let revision = feedRepository.revision
         guard let cacheNamespace else {
             return nil
         }
@@ -255,65 +418,220 @@ final class APIClient: ObservableObject {
             return nil
         }
 
-        guard self.cacheNamespace == cacheNamespace else { return nil }
+        guard self.cacheNamespace == cacheNamespace, feedRepository.revision == revision else { return nil }
+        MediaImageCache.shared.registerPosterDeliveries(from: response, namespace: mediaCacheNamespace)
         MediaPerformance.mark(allowExpired ? "feed_disk_cache_restore" : "feed_disk_cache_hit")
+        cacheOpeningDescriptors(response)
         cacheInitialStoryStacks(response.initialStoryStacks, source: allowExpired ? "feed_disk_restore" : "feed_disk")
         return response
     }
 
-    var feedSessionIdentity: String { "\(baseURL?.absoluteString ?? "")|\(authToken ?? "")" }
+    var feedSessionIdentity: String { "\(baseURL?.absoluteString ?? "")|\(accountIdentifier ?? "")|\(authToken ?? "")" }
 
     func mobileFeedPage(cursor: String, limit: Int = 20) async throws -> MobileFeedPageResponse {
-        try await get("/api/mobile/feed", queryItems: [
+        let sessionIdentity = feedSessionIdentity
+        let revision = feedRepository.revision
+        let response: MobileFeedPageResponse = try await get("/api/mobile/feed", queryItems: [
             URLQueryItem(name: "cursor", value: cursor),
             URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50))),
             URLQueryItem(name: "format", value: "timeline-v1"),
+            URLQueryItem(name: "startup", value: "compact-v1"),
         ])
-    }
-
-    func mobileFeed(cursor: String? = nil, limit: Int = 20) async throws -> MobileFeedResponse {
-        let namespace = cacheNamespace
-        Task { @MainActor [weak self] in
-            await self?.refreshMediaConfigIfNeeded()
+        try Task.checkCancellation()
+        guard sessionIdentity == feedSessionIdentity, revision == feedRepository.revision else { throw CancellationError() }
+        if let viewerId = openingDescriptorViewerId ?? accountIdentifier {
+            cacheOpeningDescriptors(response.initialPlaybackDescriptors ?? [], viewerId: viewerId, replacing: false)
         }
-
-        var queryItems = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 50)))]
-        if let cursor, !cursor.isEmpty {
-            queryItems.append(URLQueryItem(name: "cursor", value: cursor))
-        }
-        let response: MobileFeedResponse = try await get(
-            "/api/mobile/feed",
-            queryItems: queryItems
-        )
-        cacheInitialStoryStacks(response.initialStoryStacks, source: "feed_network")
-
-        Task { @MainActor [weak self] in
-            guard let self else {
-                return
-            }
-
-            if cursor == nil, let namespace, self.cacheNamespace == namespace {
-                await saveFeedToDisk(response, namespace: namespace)
-                await saveInitialStoryStacksToDisk(response.initialStoryStacks, namespace: namespace)
-            }
-        }
-
         return response
     }
 
-    func refreshMediaConfigIfNeeded(force: Bool = false) async {
-        if !force,
-           let mediaConfigRefreshedAt,
-           Date().timeIntervalSince(mediaConfigRefreshedAt) < mediaConfigRefreshCooldown {
+    var memoryCachedMobileFeed: MobileFeedRepository.Snapshot? { feedRepository.snapshot }
+
+    func mobileFeed(cursor: String? = nil, limit: Int = 20, forceRefresh: Bool = true) async throws -> MobileFeedResponse {
+        let limit = min(max(limit, 1), 50)
+        if let cursor, !cursor.isEmpty {
+            return try await get("/api/mobile/feed", queryItems: [
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "cursor", value: cursor),
+            ])
+        }
+        return try await feedRepository.load(limit: limit, forceRefresh: forceRefresh) { [weak self] in
+            guard let self else { throw CancellationError() }
+            let namespace = cacheNamespace, revision = feedRepository.revision
+            feedDiskRevision = Self.nextFeedDiskRevision()
+            let diskRevision = feedDiskRevision
+            let response: MobileFeedResponse = try await get("/api/mobile/feed", queryItems: [
+                URLQueryItem(name: "limit", value: String(limit)),
+                URLQueryItem(name: "startup", value: "compact-v1"),
+            ])
+            try Task.checkCancellation()
+            guard feedRepository.revision == revision else { throw CancellationError() }
+            cacheOpeningDescriptors(response)
+            cacheInitialStoryStacks(response.initialStoryStacks, source: "feed_network")
+            let requestedStackRevisions = Dictionary(uniqueKeysWithValues:
+                (response.initialStoryStacks ?? [:]).keys.map { ($0, self.storyStackRequestRevision(for: $0)) })
+            Task { @MainActor [weak self] in
+                guard let self, let namespace, self.cacheNamespace == namespace,
+                      feedRepository.revision == revision else { return }
+                await saveFeedToDisk(response, namespace: namespace, revision: diskRevision)
+                guard feedRepository.revision == revision else { return }
+                await saveInitialStoryStacksToDisk(response.initialStoryStacks, namespace: namespace,
+                    revisions: requestedStackRevisions)
+            }
+            return response
+        }
+    }
+
+    private func cacheOpeningDescriptors(_ response: MobileFeedResponse) {
+        cacheOpeningDescriptors(response.initialPlaybackDescriptors ?? [], viewerId: response.myStory.owner.id, replacing: true)
+    }
+
+    private func cacheOpeningDescriptors(_ descriptors: [InitialPlaybackDescriptor], viewerId: String, replacing: Bool) {
+        if replacing || openingDescriptorViewerId != viewerId {
+            openingDescriptors.removeAll()
+            openingDescriptorOrder.removeAll()
+        }
+        openingDescriptorViewerId = viewerId
+        openingDescriptors = openingDescriptors.filter {
+            $0.value.isValid(viewerId: viewerId) && !storyDeletions.hiddenIDs.contains($0.value.item.id)
+        }
+        openingDescriptorOrder.removeAll { openingDescriptors[$0] == nil }
+        let valid = descriptors.prefix(Self.maximumOpeningDescriptorsPerResponse).filter {
+            $0.isValid(viewerId: viewerId) && !storyDeletions.hiddenIDs.contains($0.item.id)
+        }
+        // A bounded recent-page cache keeps next-page previews ready without
+        // allowing every pagination response to grow session memory forever.
+        for descriptor in valid.reversed() {
+            openingDescriptors[descriptor.stackId] = descriptor
+            openingDescriptorOrder.removeAll { $0 == descriptor.stackId }
+            openingDescriptorOrder.insert(descriptor.stackId, at: 0)
+        }
+        for id in openingDescriptorOrder.dropFirst(Self.maximumRetainedOpeningDescriptors) {
+            openingDescriptors[id] = nil
+        }
+        openingDescriptorOrder = Array(openingDescriptorOrder.prefix(Self.maximumRetainedOpeningDescriptors))
+    }
+
+    func initialPlaybackDescriptor(storyId: String) -> InitialPlaybackDescriptor? {
+        guard authToken != nil, let viewerId = openingDescriptorViewerId,
+              let descriptor = openingDescriptors[storyId],
+              descriptor.isValid(viewerId: viewerId),
+              !storyDeletions.hiddenIDs.contains(descriptor.item.id) else { return nil }
+        return descriptor
+    }
+
+    func prepareDraftImage(upload: ImageUploadResponse, source: PreparedImageDerivativeUpload,
+                           contentMode: StoryImageContentMode) async throws {
+        guard let uploadSessionId = upload.uploadSessionId else { return }
+        struct Body: Encodable {
+            let uploadSessionId: String
+            let basePathname: String
+            let storageProvider: String
+            let sourceUpload: PreparedImageDerivativeUpload
+            let contentMode: String
+        }
+        let _: BasicOkResponse = try await post("/api/mobile/stories/image-prepare", body: Body(
+            uploadSessionId: uploadSessionId, basePathname: upload.basePathname,
+            storageProvider: upload.storageProvider ?? "vercel-blob", sourceUpload: source,
+            contentMode: contentMode.rawValue))
+    }
+
+    private var mediaConfigScope: MediaControlConfig.Scope? {
+        guard let authToken, !authToken.isEmpty, let baseURL else { return nil }
+        return .init(origin: baseURL.absoluteString, account: accountIdentifier ?? authToken,
+                     build: mediaConfigBuild, deviceID: deviceId())
+    }
+
+    private func activateMediaConfigScope() {
+        mediaConfigScopeGeneration = UUID()
+        mediaConfigRevision &+= 1
+        mediaConfigFetch?.task.cancel()
+        mediaConfigFetch = nil
+        mediaConfigRetryTask?.cancel()
+        mediaConfigRetryTask = nil
+        mediaConfigRefreshedAt = nil
+        mediaConfigRetryAt = nil
+        mediaConfigFailures = 0
+        mediaControlConfig.activate(scope: mediaConfigScope)
+    }
+
+    /// Called while decoding an authenticated network feed, before descriptors,
+    /// stack caches, or callers can start media preparation. Cached feed bodies
+    /// must not extend the separately persisted configuration's lifetime.
+    private func acceptFeedMediaConfig(_ config: MobileMediaConfigResponse.Media?) {
+        guard let config, let scope = mediaConfigScope else {
+            Task { @MainActor [weak self] in await self?.refreshMediaConfigIfNeeded() }
             return
         }
+        guard mediaControlConfig.apply(config, for: scope) else { return }
+        mediaConfigRevision &+= 1
+        mediaConfigRefreshedAt = Date()
+        mediaConfigFailures = 0
+        mediaConfigRetryAt = nil
+        mediaConfigRetryTask?.cancel()
+        mediaConfigRetryTask = nil
+    }
 
+    func refreshMediaConfigIfNeeded(force: Bool = false) async {
+        guard let scope = mediaConfigScope else { return }
+        if let pending = mediaConfigFetch {
+            await pending.task.value
+            return
+        }
+        let now = Date()
+        if !force {
+            if let mediaConfigRefreshedAt,
+               now.timeIntervalSince(mediaConfigRefreshedAt) < mediaConfigRefreshCooldown { return }
+            if let mediaConfigRetryAt, now < mediaConfigRetryAt { return }
+        }
+        let id = UUID(), generation = mediaConfigScopeGeneration, revision = mediaConfigRevision
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.fetchMediaConfig(id: id, scope: scope, generation: generation, revision: revision)
+        }
+        mediaConfigFetch = (id, task)
+        await task.value
+    }
+
+    private func fetchMediaConfig(id: UUID, scope: MediaControlConfig.Scope, generation: UUID, revision: UInt64) async {
+        var retryDelay: TimeInterval?
         do {
             let response: MobileMediaConfigResponse = try await get("/api/mobile/media-config")
-            MediaControlConfig.shared.apply(response.media)
+            try Task.checkCancellation()
+            guard response.ok else { throw APIClientError.invalidResponse }
+            guard generation == mediaConfigScopeGeneration, revision == mediaConfigRevision,
+                  mediaControlConfig.apply(response.media, for: scope) else {
+                if mediaConfigFetch?.id == id { mediaConfigFetch = nil }
+                return
+            }
+            mediaConfigRevision &+= 1
             mediaConfigRefreshedAt = Date()
+            mediaConfigFailures = 0
+            mediaConfigRetryAt = nil
         } catch {
-            mediaConfigRefreshedAt = Date()
+            guard !Task.isCancelled, !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled,
+                  generation == mediaConfigScopeGeneration, revision == mediaConfigRevision else {
+                if mediaConfigFetch?.id == id { mediaConfigFetch = nil }
+                return
+            }
+            mediaConfigFailures += 1
+            let delay = min(30.0, pow(2, Double(min(mediaConfigFailures - 1, 5))))
+            mediaConfigRetryAt = Date().addingTimeInterval(delay)
+            // Bound automatic retries; a later feed/foreground refresh can retry
+            // after backoff. A failed request never starts the success cooldown.
+            if mediaConfigFailures <= 5 { retryDelay = delay }
+        }
+        if mediaConfigFetch?.id == id { mediaConfigFetch = nil }
+        if let retryDelay {
+            mediaConfigRetryTask?.cancel()
+            mediaConfigRetryTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(retryDelay)) } catch { return }
+                guard let self, !Task.isCancelled, generation == self.mediaConfigScopeGeneration,
+                      revision == self.mediaConfigRevision else { return }
+                self.mediaConfigRetryTask = nil
+                await self.refreshMediaConfigIfNeeded(force: true)
+            }
         }
     }
 
@@ -343,48 +661,105 @@ final class APIClient: ObservableObject {
     }
 
     func invalidateMobileFeedCache() {
+        invalidateSharedFeed()
         guard let cacheNamespace else {
             return
         }
 
+        let revision = feedDiskRevision
         Task {
-            await responseCache.remove(namespace: cacheNamespace, key: "feed")
+            await responseCache.invalidateFeed(namespace: cacheNamespace, revision: revision)
         }
         MediaPerformance.mark("feed_disk_cache_clear")
     }
 
     func storyStack(storyId: String, refresh: Bool = false) async throws -> StoryStackResponse {
+        let revision = storyStackRequestRevision(for: storyId)
         if !refresh, let cached = storyStackCache[storyId] {
             MediaPerformance.mark("story_stack_cache_hit id=\(storyId)")
             return cached
         }
 
         if !refresh, let diskCached = await cachedStoryStack(storyId: storyId) {
+            guard revision == storyStackRequestRevision(for: storyId) else { throw CancellationError() }
             storyStackCache[storyId] = diskCached
             return diskCached
         }
 
+        try Task.checkCancellation()
+        guard revision == storyStackRequestRevision(for: storyId) else { throw CancellationError() }
         if let fetch = storyStackFetches[storyId] {
+            // A visible consumer takes ownership from the bounded touch lease.
+            touchStackOwners.removeValue(forKey: storyId)
             MediaPerformance.mark("story_stack_fetch_join id=\(storyId)")
-            return try await fetch.value
+            let response = try await fetch.value
+            guard !Task.isCancelled, revision == storyStackRequestRevision(for: storyId) else { throw CancellationError() }
+            return response
         }
 
         MediaPerformance.mark("story_stack_cache_miss id=\(storyId)")
-        return try await fetchStoryStackFromNetwork(storyId: storyId)
+        let response = try await fetchStoryStackFromNetwork(storyId: storyId)
+        guard !Task.isCancelled, revision == storyStackRequestRevision(for: storyId) else { throw CancellationError() }
+        return response
+    }
+
+    func beginTouchedStoryStackRequest(storyId: String) -> TouchedStoryStackRequest {
+        let revision = storyStackRequestRevision(for: storyId)
+        if let cached = storyStackCache[storyId] {
+            return TouchedStoryStackRequest(storyId: storyId, owner: nil, task: Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, revision == self.storyStackRequestRevision(for: storyId) else { throw CancellationError() }
+                return cached
+            })
+        }
+        if let shared = storyStackFetches[storyId] {
+            return TouchedStoryStackRequest(storyId: storyId, owner: nil, task: shared)
+        }
+        let owner = UUID(), fetchID = UUID()
+        let task = Task { @MainActor [weak self] () throws -> StoryStackResponse in
+            guard let self else { throw CancellationError() }
+            defer {
+                if self.storyStackFetchIDs[storyId] == fetchID {
+                    self.storyStackFetches[storyId] = nil
+                    self.storyStackFetchIDs[storyId] = nil
+                    self.touchStackOwners[storyId] = nil
+                }
+            }
+            guard !Task.isCancelled, revision == self.storyStackRequestRevision(for: storyId) else { throw CancellationError() }
+            let response = try await self.fetchStoryStackFromNetwork(storyId: storyId)
+            guard !Task.isCancelled, revision == self.storyStackRequestRevision(for: storyId) else { throw CancellationError() }
+            return response
+        }
+        storyStackFetches[storyId] = task
+        storyStackFetchIDs[storyId] = fetchID
+        touchStackOwners[storyId] = owner
+        return TouchedStoryStackRequest(storyId: storyId, owner: owner, task: task)
+    }
+
+    func releaseTouchedStoryStackRequest(_ request: TouchedStoryStackRequest, claimedByViewer: Bool) {
+        guard let owner = request.owner, touchStackOwners[request.storyId] == owner else { return }
+        touchStackOwners[request.storyId] = nil
+        guard !claimedByViewer else { return }
+        // Never cancel work that existed before this press or has gained a
+        // visible/shared consumer while the press was held.
+        storyStackFetchIDs[request.storyId] = nil
+        storyStackFetches.removeValue(forKey: request.storyId)?.cancel()
+    }
+
+    func memoryCachedStoryStack(storyId: String) -> StoryStackResponse? {
+        storyStackCache[storyId]
     }
 
     func cachedStoryStackForDisplay(storyId: String) async -> StoryStackResponse? {
+        let revision = storyStackRequestRevision(for: storyId)
         if let cached = storyStackCache[storyId] {
             MediaPerformance.mark("story_stack_display_cache_hit id=\(storyId)")
             return cached
         }
 
-        guard let diskCached = await cachedStoryStack(storyId: storyId) else {
-            return nil
-        }
+        guard let diskCached = await cachedStoryStack(storyId: storyId),
+              !Task.isCancelled, revision == storyStackRequestRevision(for: storyId) else { return nil }
 
         storyStackCache[storyId] = diskCached
-        MediaPreheater.preheat(stack: diskCached.story, preheatVideoAssets: false)
         return diskCached
     }
 
@@ -409,44 +784,56 @@ final class APIClient: ObservableObject {
         }
     }
 
-    func prefetchStoryStacks(ids: [String], refresh: Bool = false, limit: Int = 6) {
-        let resolvedLimit = min(limit, NetworkQualityMonitor.shared.stackPreheatLimit)
+    func prefetchStoryStacks(ids: [String], refresh: Bool = false, limit: Int = 6, required: Bool = false,
+                             onStackReady: (@MainActor (StoryStackResponse) -> Void)? = nil) {
+        let resolvedLimit = required ? limit : min(limit, NetworkQualityMonitor.shared.stackPreheatLimit)
+        let generation = storyStackScopeGeneration
         var seen = Set<String>()
-        let uniqueIds = ids
-            .filter { !$0.isEmpty }
-            .filter { seen.insert($0).inserted }
-            .prefix(resolvedLimit)
-
+        let uniqueIds = ids.filter { !$0.isEmpty }.filter { seen.insert($0).inserted }.prefix(resolvedLimit)
         for id in uniqueIds {
-            if storyStackFetches[id] != nil {
+            let revision = storyStackRequestRevision(for: id)
+            if !refresh, let cached = storyStackCache[id] {
+                onStackReady?(cached)
                 continue
             }
-
-            if !refresh, storyStackCache[id] != nil {
+            if refresh, let refreshedAt = storyStackRefreshedAt[id],
+               Date().timeIntervalSince(refreshedAt) < storyStackRefreshCooldown,
+               let cached = storyStackCache[id] {
+                onStackReady?(cached)
                 continue
             }
-
-            if refresh,
-               let refreshedAt = storyStackRefreshedAt[id],
-               Date().timeIntervalSince(refreshedAt) < storyStackRefreshCooldown {
-                continue
-            }
-
-            storyStackFetches[id] = Task { @MainActor [weak self] in
-                guard let self else {
-                    throw APIClientError.invalidResponse
+            let fetch: Task<StoryStackResponse, Error>
+            if let existing = storyStackFetches[id] {
+                touchStackOwners[id] = nil
+                fetch = existing
+            } else {
+                let fetchID = UUID()
+                fetch = Task { @MainActor [weak self] in
+                    guard let self else { throw APIClientError.invalidResponse }
+                    let interval = MediaPerformance.beginInterval("story_stack_prefetch_end id=\(id)")
+                    MediaPerformance.mark("story_stack_prefetch_start id=\(id)")
+                    defer {
+                        MediaPerformance.endInterval(interval, event: "story_stack_prefetch_end id=\(id)")
+                        if generation == self.storyStackScopeGeneration, self.storyStackFetchIDs[id] == fetchID {
+                            self.storyStackFetches[id] = nil
+                            self.storyStackFetchIDs[id] = nil
+                            self.touchStackOwners[id] = nil
+                        }
+                    }
+                    guard !Task.isCancelled, revision == self.storyStackRequestRevision(for: id) else { throw CancellationError() }
+                    let response = try await self.fetchStoryStackFromNetwork(storyId: id)
+                    guard !Task.isCancelled, revision == self.storyStackRequestRevision(for: id) else { throw CancellationError() }
+                    return response
                 }
-
-                let prefetchInterval = MediaPerformance.beginInterval("story_stack_prefetch_end id=\(id)")
-                MediaPerformance.mark("story_stack_prefetch_start id=\(id)")
-                defer {
-                    MediaPerformance.endInterval(prefetchInterval, event: "story_stack_prefetch_end id=\(id)")
-                    self.storyStackFetches[id] = nil
+                storyStackFetches[id] = fetch
+                storyStackFetchIDs[id] = fetchID
+            }
+            if let onStackReady {
+                Task { @MainActor [weak self] in
+                    guard let response = try? await fetch.value, !Task.isCancelled,
+                          let self, revision == self.storyStackRequestRevision(for: id) else { return }
+                    onStackReady(response)
                 }
-
-                let response = try await self.fetchStoryStackFromNetwork(storyId: id)
-                MediaPreheater.preheat(stack: response.story, preheatVideoAssets: false)
-                return response
             }
         }
     }
@@ -461,9 +848,10 @@ final class APIClient: ObservableObject {
         var restoredCount = 0
 
         for id in uniqueIds where storyStackCache[id] == nil {
-            if let cached = await cachedStoryStack(storyId: id) {
+            let revision = storyStackRequestRevision(for: id)
+            if let cached = await cachedStoryStack(storyId: id),
+               !Task.isCancelled, revision == storyStackRequestRevision(for: id) {
                 storyStackCache[id] = cached
-                MediaPreheater.preheat(stack: cached.story, preheatVideoAssets: false)
                 restoredCount += 1
             }
         }
@@ -476,13 +864,13 @@ final class APIClient: ObservableObject {
     }
 
     func invalidateStoryStacks(ids: [String] = []) {
+        let storyRevision = advanceStoryStackInvalidation(ids: ids)
         if ids.isEmpty {
-            storyStackCache.removeAll()
-            storyStackFetches.removeAll()
-            storyStackRefreshedAt.removeAll()
+            invalidateStoryStackScope()
             if let cacheNamespace {
+                let revision = feedDiskRevision
                 Task {
-                    await responseCache.removeNamespace(cacheNamespace)
+                    await responseCache.removeNamespace(cacheNamespace, feedRevision: revision, storyRevision: storyRevision)
                 }
             }
             MediaPerformance.mark("story_stack_cache_clear all")
@@ -490,12 +878,16 @@ final class APIClient: ObservableObject {
         }
 
         ids.forEach { id in
+            openingDescriptors = openingDescriptors.filter { $0.key != id && $0.value.item.id != id }
             storyStackCache.removeValue(forKey: id)
-            storyStackFetches.removeValue(forKey: id)
+            storyStackFetches.removeValue(forKey: id)?.cancel()
+            storyStackFetchIDs.removeValue(forKey: id)
+            touchStackOwners.removeValue(forKey: id)
             storyStackRefreshedAt.removeValue(forKey: id)
             if let cacheNamespace {
                 Task {
-                    await responseCache.remove(namespace: cacheNamespace, key: storyStackCacheKey(id))
+                    await responseCache.invalidateStoryStack(namespace: cacheNamespace,
+                        key: storyStackCacheKey(id), revision: storyRevision)
                 }
             }
             MediaPerformance.mark("story_stack_cache_clear id=\(id)")
@@ -503,15 +895,12 @@ final class APIClient: ObservableObject {
     }
 
     func clearCurrentUserMediaCache() {
-        guard let cacheNamespace else {
-            return
-        }
-
-        storyStackCache.removeAll()
-        storyStackFetches.removeAll()
-        storyStackRefreshedAt.removeAll()
+        let storyRevision = advanceStoryStackInvalidation(ids: [])
+        invalidateStoryStackScope()
+        guard let cacheNamespace else { return }
+        let revision = feedDiskRevision
         Task {
-            await responseCache.removeNamespace(cacheNamespace)
+            await responseCache.removeNamespace(cacheNamespace, feedRevision: revision, storyRevision: storyRevision)
         }
         MediaPerformance.mark("media_disk_cache_clear current_user")
     }
@@ -553,69 +942,6 @@ final class APIClient: ObservableObject {
                 preferences: preferences.map { preference in
                     PreferenceUpdate(type: preference.type, enabled: preference.enabled)
                 }
-            )
-        )
-    }
-
-    func dailyStatus() async throws -> DailyStatusResponse {
-        try await get("/api/mobile/daily")
-    }
-
-    func startDaily() async throws -> DailyStatusResponse {
-        struct Body: Encodable {
-            let eligibilityAccepted: Bool
-        }
-
-        return try await post(
-            "/api/mobile/daily/start",
-            body: Body(eligibilityAccepted: true)
-        )
-    }
-
-    func recordDailyProgress(
-        sessionId: String,
-        position: Int,
-        positionMs: Int,
-        durationMs: Int?,
-        event: String
-    ) async throws -> DailyStatusResponse {
-        struct Body: Encodable {
-            let sessionId: String
-            let position: Int
-            let positionMs: Int
-            let durationMs: Int?
-            let event: String
-        }
-
-        return try await post(
-            "/api/mobile/daily/progress",
-            body: Body(
-                sessionId: sessionId,
-                position: position,
-                positionMs: positionMs,
-                durationMs: durationMs,
-                event: event
-            )
-        )
-    }
-
-    func recordDailyClick(
-        sessionId: String,
-        position: Int,
-        positionMs: Int
-    ) async throws -> DailyClickResponse {
-        struct Body: Encodable {
-            let sessionId: String
-            let position: Int
-            let positionMs: Int
-        }
-
-        return try await post(
-            "/api/mobile/daily/click",
-            body: Body(
-                sessionId: sessionId,
-                position: position,
-                positionMs: positionMs
             )
         )
     }
@@ -666,18 +992,25 @@ final class APIClient: ObservableObject {
         return try await send(request)
     }
 
-    func prepareImageStoryUpload(fileName: String, contentType: String, byteSize: Int64, displayContentType: String) async throws -> ImageUploadResponse {
+    func prepareImageStoryUpload(fileName: String, contentType: String, byteSize: Int64, displayContentType: String, clientUploadId: String? = nil) async throws -> ImageUploadResponse {
         struct Body: Encodable {
             let fileName: String
             let contentType: String
             let byteSize: Int64
             let displayContentType: String
+            let clientUploadId: String?
         }
 
         return try await post(
             "/api/mobile/stories/image-upload",
-            body: Body(fileName: fileName, contentType: contentType, byteSize: byteSize, displayContentType: displayContentType)
+            body: Body(fileName: fileName, contentType: contentType, byteSize: byteSize, displayContentType: displayContentType, clientUploadId: clientUploadId)
         )
+    }
+
+    func cancelPrivateImageUpload(clientUploadId: String, uploadSessionId: String) async throws {
+        struct Body: Encodable { let clientUploadId: String; let uploadSessionId: String }
+        let _: BasicOkResponse = try await delete("/api/mobile/stories/image-upload",
+            body: Body(clientUploadId: clientUploadId, uploadSessionId: uploadSessionId))
     }
 
     @discardableResult
@@ -732,6 +1065,7 @@ final class APIClient: ObservableObject {
         _ fileURL: URL,
         byteSize: Int64,
         part: ImageUploadPart,
+        unmeteredOnly: Bool = false,
         onFirstBytesSent: (@Sendable () -> Void)? = nil
     ) async throws -> BlobUploadResult {
         guard byteSize > 0, byteSize <= part.maxSizeBytes else {
@@ -740,6 +1074,9 @@ final class APIClient: ObservableObject {
 
         var request = URLRequest(url: part.uploadUrl)
         request.httpMethod = "PUT"
+        request.allowsExpensiveNetworkAccess = !unmeteredOnly
+        request.allowsConstrainedNetworkAccess = !unmeteredOnly
+        request.allowsCellularAccess = !unmeteredOnly
         request.timeoutInterval = Self.largeVideoUploadTimeout
         if part.provider == "cloudflare-r2" {
             request.setValue(part.contentType, forHTTPHeaderField: "Content-Type")
@@ -807,6 +1144,7 @@ final class APIClient: ObservableObject {
     ) async throws -> StoryUploadResponse {
         struct Body: Encodable {
             let basePathname: String
+            let uploadSessionId: String?
             let storageProvider: String
             let sourceUpload: PreparedImageDerivativeUpload
             let contentMode: StoryImageContentMode
@@ -829,6 +1167,7 @@ final class APIClient: ObservableObject {
             "/api/mobile/stories/image-complete",
             body: Body(
                 basePathname: upload.basePathname,
+                uploadSessionId: upload.uploadSessionId,
                 storageProvider: upload.storageProvider ?? "vercel-blob",
                 sourceUpload: sourceUpload,
                 contentMode: contentMode,
@@ -1078,12 +1417,17 @@ final class APIClient: ObservableObject {
                 isLimited: isLimitedPath
             )
 
-        if byteSize >= multipartThreshold {
+        // Once an MPU has acknowledged parts, its geometry is part of that
+        // transfer's identity. A path/policy change may alter defaults, but must
+        // neither discard those receipts nor switch the upload to a single PUT.
+        let existingMultipart = try await Self.loadBlobMultipartState(
+            pathname: source.pathname, sourceByteSize: byteSize)
+        if existingMultipart != nil || byteSize >= multipartThreshold {
             return try await uploadBlobVideoFileMultipart(
                 fileURL: fileURL,
                 byteSize: byteSize,
                 source: source,
-                partByteSize: multipartPartSize,
+                partByteSize: existingMultipart?.partByteSize ?? multipartPartSize,
                 unmeteredOnly: unmeteredOnly,
                 concurrency: multipartConcurrency,
                 onRetry: onRetry,
@@ -1124,6 +1468,9 @@ final class APIClient: ObservableObject {
                 return nil
             } catch {
                 lastError = error
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
                 guard attempt < 4 else { break }
                 onRetry?("blob_attempt_\(attempt)")
                 try await Task.sleep(for: .milliseconds(700 * attempt))
@@ -1469,7 +1816,7 @@ final class APIClient: ObservableObject {
     private static func loadBlobMultipartState(
         pathname: String,
         sourceByteSize: Int64,
-        partByteSize: Int64
+        partByteSize: Int64? = nil
     ) async throws -> BlobMultipartUploadState? {
         await Task.detached(priority: .utility) {
             let url = blobMultipartStateURL(pathname: pathname)
@@ -1477,7 +1824,8 @@ final class APIClient: ObservableObject {
                   let state = try? JSONDecoder().decode(BlobMultipartUploadState.self, from: data),
                   state.pathname == pathname,
                   state.sourceByteSize == sourceByteSize,
-                  state.partByteSize == partByteSize else {
+                  let storedPartSize = state.partByteSize, storedPartSize > 0,
+                  partByteSize == nil || storedPartSize == partByteSize else {
                 try? FileManager.default.removeItem(at: url)
                 return nil
             }
@@ -1549,11 +1897,12 @@ final class APIClient: ObservableObject {
         onFirstBytesSent: (@Sendable () -> Void)?
     ) async throws {
         let totalBytes = try await StoryUploadFileIO.fileSize(at: fileURL)
-        try await BackgroundTusUploadTransport.shared.waitForRestoredTransfer(attemptID: attemptId, uploadURL: uploadURL)
+        let restoredTransfer = try await backgroundTusTransport.waitForRestoredTransfer(
+            attemptID: attemptId, uploadURL: uploadURL, allowMetered: !unmeteredOnly)
         let headStarted = Date()
         // Consume the hint once, including calls that fail before sending. A
         // reused response in this process must never restart an uncertain PATCH.
-        let startsAtZero = freshUpload && freshTusStarts.count < 200 && freshTusStarts.insert(uploadURL).inserted
+        let startsAtZero = !restoredTransfer && freshUpload && freshTusStarts.count < 200 && freshTusStarts.insert(uploadURL).inserted
         var offset = startsAtZero ? 0 : try await tusUploadOffsetWithRetry(
             uploadURL: uploadURL, onRetry: onRetry
         )
@@ -1593,8 +1942,10 @@ final class APIClient: ObservableObject {
 
                 // The delegate enqueues each subsequent PATCH while handling the
                 // background session event; foreground resumption is not required.
-                let chunkBytes = chunkController?.nextLength(remaining: totalBytes - offset)
-                    ?? min(TusUploadChunkPolicy.limit(maxChunkBytes), totalBytes - offset)
+                let chunkBytes = tusChunkUploader == nil
+                    ? TusUploadChunkPolicy.backgroundLength(remaining: totalBytes - offset)
+                    : (chunkController?.nextLength(remaining: totalBytes - offset)
+                        ?? min(TusUploadChunkPolicy.limit(maxChunkBytes), totalBytes - offset))
                 let chunkOffset = offset
                 let stagingStarted = Date()
                 let chunkFileURL = try await Self.stageTusUploadBody(
@@ -1629,7 +1980,7 @@ final class APIClient: ObservableObject {
                     if let tusChunkUploader {
                         (data, response) = try await tusChunkUploader(request, chunkFileURL)
                     } else {
-                        (data, response) = try await BackgroundTusUploadTransport.shared.upload(
+                        (data, response) = try await backgroundTusTransport.upload(
                             request: request,
                             bodyFileURL: chunkFileURL,
                             onProgress: onProgress,
@@ -1652,7 +2003,7 @@ final class APIClient: ObservableObject {
                     guard let nextOffset = Int64(http.value(forHTTPHeaderField: "Upload-Offset") ?? ""),
                           nextOffset == expectedOffset,
                           nextOffset <= totalBytes else {
-                        throw APIClientError.server("The media service returned an invalid upload offset.", http.statusCode)
+                        throw APIClientError.uploadResponse("The media service returned an uncertain upload offset.", 409, nil)
                     }
                     if usesInjectedTransport { chunkController?.accepted(bytes: chunkBytes, seconds: ProcessInfo.processInfo.systemUptime - transferStarted) }
                     offset = nextOffset
@@ -1664,11 +2015,12 @@ final class APIClient: ObservableObject {
                     }
                     if usesInjectedTransport { chunkController?.failed() }
                     lastError = error
-                    guard attempt < maxAttempts else {
+                    guard MediaUploadRetryPolicy.isRetryable(error),
+                          MediaUploadRetryPolicy.delay(attempt: attempt, error: error) <= 120, attempt < maxAttempts else {
                         throw lastError ?? APIClientError.server("Video upload failed.", 0)
                     }
                     onRetry?("attempt_\(attempt)")
-                    try await Task.sleep(for: .milliseconds(600 * attempt))
+                    try await Task.sleep(for: .seconds(MediaUploadRetryPolicy.delay(attempt: attempt, error: error)))
                 }
             }
         }
@@ -1749,8 +2101,7 @@ final class APIClient: ObservableObject {
             do {
                 return try await tusUploadOffset(uploadURL: uploadURL)
             } catch {
-                let statusCode = (error as? APIClientError)?.statusCode
-                if statusCode.map({ [403, 404, 410].contains($0) }) == true {
+                if !MediaUploadRetryPolicy.isRetryable(error) || MediaUploadRetryPolicy.delay(attempt: attempt, error: error) > 120 {
                     throw error
                 }
 
@@ -1759,7 +2110,7 @@ final class APIClient: ObservableObject {
                     break
                 }
                 onRetry?("head_attempt_\(attempt)")
-                try await Task.sleep(for: .milliseconds(400 * attempt))
+                try await Task.sleep(for: .seconds(MediaUploadRetryPolicy.delay(attempt: attempt, error: error)))
             }
         }
 
@@ -1800,7 +2151,8 @@ final class APIClient: ObservableObject {
 
         let (_, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
-            throw APIClientError.server("Could not resume video upload.", (response as? HTTPURLResponse)?.statusCode ?? 0)
+            throw APIClientError.uploadResponse("Could not resume video upload.", (response as? HTTPURLResponse)?.statusCode ?? 0,
+                MediaUploadRetryPolicy.retryAfter((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")))
         }
 
         guard let offset = Int64(http.value(forHTTPHeaderField: "Upload-Offset") ?? "") else {
@@ -1841,9 +2193,9 @@ final class APIClient: ObservableObject {
         let detail = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return APIClientError.server(
+        return APIClientError.uploadResponse(
             detail?.isEmpty == false ? "Video upload failed: \(detail!)" : "Video upload failed.",
-            statusCode
+            statusCode, MediaUploadRetryPolicy.retryAfter((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
         )
     }
 
@@ -1987,12 +2339,19 @@ final class APIClient: ObservableObject {
     }
 
     private func fetchStoryStackFromNetwork(storyId: String) async throws -> StoryStackResponse {
+        let revision = storyStackRequestRevision(for: storyId)
         let networkInterval = MediaPerformance.beginInterval("story_stack_network id=\(storyId)")
         do {
             let response: StoryStackResponse = try await get("/api/mobile/stories/\(storyId)")
+            guard !Task.isCancelled, revision == storyStackRequestRevision(for: storyId) else { throw CancellationError() }
             storyStackCache[storyId] = response
             storyStackRefreshedAt[storyId] = Date()
-            await saveStoryStackToDisk(response, storyId: storyId)
+            if let namespace = cacheNamespace {
+                Task(priority: .utility) { [responseCache] in
+                    await responseCache.writeStoryStack(response, namespace: namespace,
+                        key: "story-stack-\(storyId)", revision: revision.value)
+                }
+            }
             MediaPerformance.endInterval(networkInterval, event: "story_stack_network id=\(storyId)")
             return response
         } catch {
@@ -2002,27 +2361,31 @@ final class APIClient: ObservableObject {
     }
 
     private func cachedStoryStack(storyId: String) async -> StoryStackResponse? {
+        let revision = storyStackRequestRevision(for: storyId)
         guard let cacheNamespace else {
             return nil
         }
 
-        guard let response = await responseCache.read(
+        guard let response = await responseCache.readStoryStack(
             StoryStackResponse.self,
             namespace: cacheNamespace,
             key: storyStackCacheKey(storyId),
+            revision: revision.value,
             maxAge: storyStackDiskCacheMaxAge
         ) else {
             MediaPerformance.mark("story_stack_disk_cache_miss id=\(storyId)")
             return nil
         }
 
+        guard !Task.isCancelled, self.cacheNamespace == cacheNamespace,
+              revision == storyStackRequestRevision(for: storyId) else { return nil }
+        MediaImageCache.shared.registerPosterDeliveries(from: response, namespace: mediaCacheNamespace)
         MediaPerformance.mark("story_stack_disk_cache_hit id=\(storyId)")
         return response
     }
 
-    private func saveFeedToDisk(_ response: MobileFeedResponse, namespace cacheNamespace: String) async {
-
-        await responseCache.write(response, namespace: cacheNamespace, key: "feed")
+    private func saveFeedToDisk(_ response: MobileFeedResponse, namespace cacheNamespace: String, revision: UInt64) async {
+        await responseCache.writeFeed(response, namespace: cacheNamespace, revision: revision)
         MediaPerformance.mark("feed_disk_cache_write")
     }
 
@@ -2035,18 +2398,21 @@ final class APIClient: ObservableObject {
         stacks.forEach { storyId, response in
             storyStackCache[storyId] = response
             storyStackRefreshedAt[storyId] = cachedAt
-            MediaPreheater.preheat(stack: response.story, preheatVideoAssets: false)
         }
         MediaPerformance.mark("story_stack_manifest_cache source=\(source) count=\(stacks.count)")
     }
 
-    private func saveInitialStoryStacksToDisk(_ stacks: [String: StoryStackResponse]?, namespace cacheNamespace: String) async {
+    private func saveInitialStoryStacksToDisk(_ stacks: [String: StoryStackResponse]?, namespace cacheNamespace: String,
+                                             revisions: [String: StoryStackRequestRevision]) async {
         guard let stacks, !stacks.isEmpty else {
             return
         }
 
         for (storyId, response) in stacks {
-            await responseCache.write(response, namespace: cacheNamespace, key: storyStackCacheKey(storyId))
+            guard let revision = revisions[storyId], !Task.isCancelled,
+                  revision == storyStackRequestRevision(for: storyId) else { continue }
+            await responseCache.writeStoryStack(response, namespace: cacheNamespace,
+                key: storyStackCacheKey(storyId), revision: revision.value)
         }
         MediaPerformance.mark("story_stack_manifest_disk_write count=\(stacks.count)")
     }
@@ -2056,7 +2422,9 @@ final class APIClient: ObservableObject {
             return
         }
 
-        await responseCache.write(response, namespace: cacheNamespace, key: storyStackCacheKey(storyId))
+        let revision = storyStackRequestRevision(for: storyId)
+        await responseCache.writeStoryStack(response, namespace: cacheNamespace,
+            key: storyStackCacheKey(storyId), revision: revision.value)
         MediaPerformance.mark("story_stack_disk_cache_write id=\(storyId)")
     }
 
@@ -2070,6 +2438,7 @@ final class APIClient: ObservableObject {
     }
 
     private func makeRequest(path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
+        try Task.checkCancellation()
         guard let baseURL else {
             throw APIClientError.invalidBaseURL
         }
@@ -2087,9 +2456,8 @@ final class APIClient: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(deviceId(), forHTTPHeaderField: "X-Device-Id")
         request.setValue(Self.mediaPipelineVersion, forHTTPHeaderField: "X-UBEYE-Media-Pipeline")
-        if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-           !appBuild.isEmpty {
-            request.setValue(appBuild, forHTTPHeaderField: "X-UBEYE-App-Build")
+        if !mediaConfigBuild.isEmpty, mediaConfigBuild != "unknown" {
+            request.setValue(mediaConfigBuild, forHTTPHeaderField: "X-UBEYE-App-Build")
         }
         if let authToken {
             request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
@@ -2100,8 +2468,11 @@ final class APIClient: ObservableObject {
     private func send<T: Decodable>(_ request: URLRequest) async throws -> T {
         let startedAt = Date()
         let identity = feedSessionIdentity
-        let (data, http) = try await transport.data(for: request)
-        guard identity == feedSessionIdentity else { throw CancellationError() }
+        let configGeneration = mediaConfigScopeGeneration
+        let configRevision = mediaConfigRevision
+        try Task.checkCancellation()
+        let (data, http) = try await transport.data(for: request, feedRevision: feedTransportRevision)
+        guard identity == feedSessionIdentity, configGeneration == mediaConfigScopeGeneration else { throw CancellationError() }
         let requestPath = request.url?.path ?? "unknown"
         if requestPath != "/api/mobile/performance-events" {
             MediaPerformance.measure("api_request path=\(requestPath) status=\(http.statusCode)", since: startedAt)
@@ -2115,13 +2486,37 @@ final class APIClient: ObservableObject {
             throw APIClientError.server(envelope?.error ?? "The server returned HTTP \(http.statusCode).", http.statusCode)
         }
 
+        if request.httpMethod != "GET", Self.mutationChangesFeed(path: requestPath, method: request.httpMethod ?? "") {
+            invalidateMobileFeedCache()
+        }
         let decodeStartedAt = Date()
         let value = try await transport.decode(T.self, from: data)
-        guard identity == feedSessionIdentity else { throw CancellationError() }
+        guard identity == feedSessionIdentity, configGeneration == mediaConfigScopeGeneration else { throw CancellationError() }
+        // Only accepted, account-scoped responses may install transport credentials.
+        if let feed = value as? MobileFeedResponse {
+            MediaImageCache.shared.registerPosterDeliveries(from: feed, namespace: mediaCacheNamespace)
+        } else if let page = value as? MobileFeedPageResponse {
+            MediaImageCache.shared.registerPosterDeliveries(from: page,
+                viewerId: openingDescriptorViewerId ?? accountIdentifier, namespace: mediaCacheNamespace)
+        } else if let stack = value as? StoryStackResponse {
+            MediaImageCache.shared.registerPosterDeliveries(from: stack, namespace: mediaCacheNamespace)
+        }
+        if requestPath == "/api/mobile/feed", configRevision == mediaConfigRevision {
+            if let feed = value as? MobileFeedResponse { acceptFeedMediaConfig(feed.mediaConfig) }
+            else if let page = value as? MobileFeedPageResponse { acceptFeedMediaConfig(page.mediaConfig) }
+        }
         if requestPath != "/api/mobile/performance-events" {
             MediaPerformance.measure("api_decode path=\(requestPath) bytes=\(data.count)", since: decodeStartedAt)
         }
         return value
+    }
+
+    private static func mutationChangesFeed(path: String, method: String) -> Bool {
+        if ["/api/mobile/follows", "/api/mobile/blocks", "/api/mobile/account",
+            "/api/mobile/account/avatar", "/api/mobile/account/avatar/reposition",
+            "/api/mobile/stories/image-complete", "/api/mobile/stories/video-complete"].contains(path) { return true }
+        return method == "DELETE" && path.hasPrefix("/api/mobile/stories/")
+            && path.split(separator: "/").count == 4
     }
 
     private func deviceId() -> String {
@@ -2163,7 +2558,7 @@ final class APIClient: ObservableObject {
             return nil
         }
 
-        let seed = "\(baseURLString)|\(authToken)"
+        let seed = "\(baseURLString)|\(accountIdentifier ?? "")|\(authToken)"
         let digest = SHA256.hash(data: Data(seed.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

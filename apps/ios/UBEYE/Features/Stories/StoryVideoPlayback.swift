@@ -6,6 +6,7 @@ import UIKit
 struct AutoPlayVideoPlayer: View {
     let source: StoryVideoPlaybackSource
     let thumbnailUrl: URL?
+    let posterRequestPurpose: MediaImageRequestPurpose
     let expectedDuration: TimeInterval?
     let preloadSources: [StoryVideoPlaybackSource]
     let playerPool: StoryVideoPlaybackPool?
@@ -25,6 +26,7 @@ struct AutoPlayVideoPlayer: View {
     init(
         source: StoryVideoPlaybackSource,
         thumbnailUrl: URL? = nil,
+        posterRequestPurpose: MediaImageRequestPurpose? = nil,
         expectedDuration: TimeInterval? = nil,
         preloadSources: [StoryVideoPlaybackSource] = [],
         playerPool: StoryVideoPlaybackPool? = nil,
@@ -41,6 +43,7 @@ struct AutoPlayVideoPlayer: View {
     ) {
         self.source = source
         self.thumbnailUrl = thumbnailUrl
+        self.posterRequestPurpose = posterRequestPurpose ?? (isActive ? .visible : .next)
         self.expectedDuration = expectedDuration
         self.preloadSources = preloadSources
         self.playerPool = playerPool
@@ -81,7 +84,7 @@ struct AutoPlayVideoPlayer: View {
                     .allowsHitTesting(false)
                     .zIndex(1)
             } else if showsThumbnailWhileLoading, !playback.isReadyForPlayback, let thumbnailUrl {
-                CachedAsyncImage(url: thumbnailUrl) { image in
+                CachedAsyncImage(url: thumbnailUrl, requestPurpose: posterRequestPurpose) { image in
                     StoryCanvasImage(image: image, contentMode: contentMode)
                 } placeholder: {
                     Color.black
@@ -97,10 +100,11 @@ struct AutoPlayVideoPlayer: View {
                     playback.retry(playerPool: playerPool)
                 } label: {
                     Label("Retry video", systemImage: "arrow.clockwise")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(UBEYETypography.button)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
+                        .frame(minHeight: 44)
                         .background(.black.opacity(0.72), in: Capsule())
                 }
                 .buttonStyle(.plain)

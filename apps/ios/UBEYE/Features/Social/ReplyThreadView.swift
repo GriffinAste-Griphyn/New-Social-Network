@@ -22,13 +22,14 @@ struct ReplyThreadView: View {
             HStack(spacing: 12) {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 18, weight: .bold))
+                        .font(.system(size: 18, weight: .regular))
                         .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Back to replies")
                 RemoteAvatar(url: thread.creator.imageUrl, size: 42, name: thread.creator.name)
-                Text(thread.creator.handle).font(.headline).lineLimit(1)
+                Text(thread.creator.handle).font(UBEYETypography.title).lineLimit(1)
                 Spacer()
             }
             .padding(.horizontal, 16)
@@ -36,7 +37,7 @@ struct ReplyThreadView: View {
             if let quotable = visibleItems.last(where: { $0.quotedReply != nil }) {
                 Button { quote(quotable) } label: {
                     Label("Quote latest reply in a story", systemImage: "quote.bubble")
-                        .font(.subheadline.weight(.semibold))
+                        .font(UBEYETypography.button)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(Color.ubeyeRed)
                 }
@@ -86,24 +87,24 @@ private struct ReplyThreadStoryCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(item.title)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                     .foregroundStyle(Color.ubeyeInk)
                     .lineLimit(2)
 
                 Spacer(minLength: 8)
 
                 Text(displayTimestamp(item.createdAt))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color.ubeyeMuted.opacity(0.7))
+                    .font(UBEYETypography.caption)
+                    .foregroundStyle(Color.ubeyeMuted)
                     .lineLimit(1)
 
                 if item.quotedReply != nil {
                     Button(action: onQuote) {
                         Image(systemName: "quote.bubble")
-                            .font(.system(size: 14, weight: .bold))
+                            .font(.system(size: 17, weight: .regular))
                             .foregroundStyle(Color.ubeyeInk)
                             .frame(width: 44, height: 44)
-                            .background(Color.ubeyeSubtle, in: Circle())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Quote reply")
@@ -111,10 +112,10 @@ private struct ReplyThreadStoryCard: View {
 
                 Button(role: .destructive, action: onDelete) {
                     Image(systemName: "trash")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 17, weight: .regular))
                         .foregroundStyle(Color.ubeyeRed)
                         .frame(width: 44, height: 44)
-                        .background(Color.ubeyeRed.opacity(0.08), in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Delete reply")
@@ -124,7 +125,7 @@ private struct ReplyThreadStoryCard: View {
 
             ZStack(alignment: .bottomLeading) {
                 ZStack(alignment: .bottom) {
-                    ReplyStoryMedia(url: item.thumbnailUrl ?? item.mediaUrl)
+                    ReplyStoryMedia(url: StoryMediaURLPolicy.card(item.thumbnailUrl ?? item.mediaUrl))
                         .frame(width: 218, height: 318)
 
                     LinearGradient(
@@ -152,12 +153,13 @@ private struct ReplyThreadStoryCard: View {
             .padding(.leading, 12)
             .padding(.bottom, 14)
         }
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.ubeyeBorder.opacity(0.9), lineWidth: 1)
-        )
-        .shadow(color: Color.ubeyeInk.opacity(0.055), radius: 10, y: 3)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
+                .padding(.leading, 12)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -166,7 +168,7 @@ private struct ReplyMessageOverlay: View {
 
     var body: some View {
         Text(message)
-            .font(.system(size: 17, weight: .semibold))
+            .font(UBEYETypography.rowTitle)
             .foregroundStyle(.white)
             .multilineTextAlignment(.leading)
             .lineLimit(5)

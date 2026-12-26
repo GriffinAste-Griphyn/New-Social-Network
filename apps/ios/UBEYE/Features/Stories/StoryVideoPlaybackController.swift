@@ -28,6 +28,9 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
 
     private var isVisible = true
     private var visibleFirstFrameLogged = false
+    // Retain the visit's start across rendition fallbacks and player rebuilds.
+    // Otherwise a slow failed attempt disappears from first-frame telemetry.
+    private(set) var visibleStartupStartedAt: Date?
     private var preparationStartedAt: Date?
     private var attachmentMilliseconds = 0
     private var prerollMilliseconds = 0
@@ -39,6 +42,8 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
     private var expectedDurationSeconds: TimeInterval?
     private var expectedPixelWidth: Int?
     private var expectedPixelHeight: Int?
+    private var selectedRenditionSize: CGSize?
+    private var renditionMetadataTask: Task<Void, Never>?
     private var didAttemptQualityUpgrade = false
     private var qualityHealthySince: Date?
     private var isPaused = false
@@ -93,6 +98,17 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
     private var shouldPlayWhileAwaitingFirstFrame = false
     private var stallEpisodeStartedAt: Date?
 
+    private let resolveStartupPlaybackURL: @MainActor (URL) -> URL
+    private let usesAdaptiveStartup: @MainActor () -> Bool
+
+    init(
+        startupPlaybackURL: (@MainActor (URL) -> URL)? = nil,
+        usesAdaptiveStartup: @escaping @MainActor () -> Bool = { MediaControlConfig.shared.usesAdaptiveStartup }
+    ) {
+        resolveStartupPlaybackURL = startupPlaybackURL ?? { MediaPlaybackQuality.startupPlaybackURL(for: $0) }
+        self.usesAdaptiveStartup = usesAdaptiveStartup
+    }
+
     func play(
         source: StoryVideoPlaybackSource,
         expectedDuration: TimeInterval?,
@@ -111,7 +127,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         let nextExpectedDurationSeconds = expectedDuration.map { max(0.001, $0) }
 
         if source.representsSameMedia(as: activePlaybackSource),
-           (!ExactVideoQualityPolicy.supports(source.url) || (activePlaybackURL ?? activeURL).map(ExactVideoQualityPolicy.supports) == true),
+           (usesAdaptiveStartup() || !ExactVideoQualityPolicy.supports(source.url) || (activePlaybackURL ?? activeURL).map(ExactVideoQualityPolicy.supports) == true),
            playbackPhase != .idle,
            !hasTerminalPlaybackFailure {
             activeURL = source.url
@@ -124,6 +140,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         activeIdentity = source.identity
         startupState = "unknown"
         visibleFirstFrameLogged = false
+        visibleStartupStartedAt = isVisible ? Date() : nil
         attachmentMilliseconds = 0
         prerollMilliseconds = 0
         preparationMilliseconds = 0
@@ -163,7 +180,14 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         expectedPixelWidth = source.pixelWidth
         expectedPixelHeight = source.pixelHeight
         let url = source.url
-        if isVisible { NetworkQualityMonitor.shared.setActivePlayback(identity: source.identity, buffering: true) }
+        if isVisible {
+            NetworkQualityMonitor.shared.beginActivePlayback(identity: source.identity,
+                recovering: playbackRetryCount > 0 || sameItemRecoveryCount > 0 || stallEpisodeStartedAt != nil)
+            // Checkout can run before the engine's queued budget notification.
+            // Establish ownership now so its drain cannot cancel the nearest job.
+            playerPool?.suspendSpeculativePreparations(activeIdentity: source.identity,
+                preservingNearest: NetworkQualityMonitor.shared.preservesNearestPreparation)
+        }
         playTask?.cancel()
         revealTask?.cancel()
         revealTask = nil
@@ -186,7 +210,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             if isVisible { self.startupInterval = startupInterval }
             else { MediaPerformance.cancelInterval(startupInterval, reason: "speculative_preparation") }
             startupMetadata = "url=\(url.lastPathComponent)"
-            let selected = MediaPlaybackQuality.preferredPlaybackURL(defaultURL: url)
+            let selected = MediaPlaybackQuality.preferredPlaybackURL(defaultURL: playbackRetryCount > 0 ? source.url : source.deliveryURL)
             let selectedSource = StoryVideoPlaybackSource(
                 identity: source.identity,
                 url: selected.url,
@@ -202,7 +226,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             }
             if let candidate = prepared,
                (!MediaPlaybackQuality.allowsPreparedPlaybackURL(candidate.playbackURL) ||
-                (ExactVideoQualityPolicy.supports(selected.url) && ExactVideoQualityPolicy.target(in: candidate.playbackURL) == nil)) {
+                (!usesAdaptiveStartup() && ExactVideoQualityPolicy.supports(selected.url) && ExactVideoQualityPolicy.target(in: candidate.playbackURL) == nil)) {
                 candidate.player.cancelPendingPrerolls()
                 candidate.player.replaceCurrentItem(with: nil)
                 prepared = nil
@@ -231,7 +255,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             let resolvedPlaybackURL = resolved?.playbackURL ?? selected.url
             let defaultPlaybackURL = prepared?.playbackURL ?? (
                 allowsStartupQualityLock
-                    ? MediaPlaybackQuality.startupPlaybackURL(for: resolvedPlaybackURL)
+                    ? self.resolveStartupPlaybackURL(resolvedPlaybackURL)
                     : MediaPlaybackQuality.adaptivePlaybackURL(for: resolvedPlaybackURL)
             )
             let playbackURL = exactQualityTarget.map {
@@ -244,7 +268,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
                 ? "staged"
                 : (prepared == nil ? "fresh" : "pooled")
             let prerollState = prepared?.wasPrerolled == true ? "ready" : "required"
-            startupState = prepared?.wasPrerolled == true ? "prerolled" : (prepared != nil ? "prepared" : (cacheState == "hit" ? "cached" : "cold"))
+            startupState = prepared?.hasDisplayableFirstFrame == true ? "frame-ready" : prepared?.wasPrerolled == true ? "prerolled" : (prepared != nil ? "prepared" : (cacheState == "hit" ? "cached" : "cold"))
             let qualityLabel = ExactVideoQualityPolicy.target(in: playbackURL).map { "exact_\($0)" } ?? selected.quality
             startupMetadata = "delivery=\(delivery) cache=\(cacheState) source=\(playerSource) preroll=\(prerollState) quality=\(qualityLabel) url=\(selected.url.lastPathComponent)"
             MediaPerformance.mark(playbackEvent("video_startup \(startupMetadata)"))
@@ -266,6 +290,9 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
                     profile: isVisible ? .cold : .prepared
                 )
             }
+            if isVisible, prepared?.wasPrerolled != true {
+                next.currentItem?.preferredForwardBufferDuration = VideoStartupPolicy.freshForwardBufferDuration
+            }
             next.pause()
             next.isMuted = true
             if #available(iOS 26.0, *) {
@@ -275,9 +302,12 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             shouldStartImmediatelyAfterPreroll = false
             let surface = prepared?.displaySurface ?? AspectFitPlayerView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
             surface.attach(next)
+            layerReadyForDisplay = prepared?.hasDisplayableFirstFrame == true
             preparationMilliseconds = prepared?.preparationMilliseconds ?? 0
             displaySurface = surface
             player = next
+            selectedRenditionSize = prepared?.selectedRenditionSize
+            resolveSelectedRendition(player: next, generation: generation)
             playbackPhase = .awaitingAttachment
             observeReadiness(
                 player: next,
@@ -307,6 +337,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         playbackPhase = .positioning
         let targetSeconds = revealTargetSeconds
         attachedPlayer.pause()
+        layerReadyForDisplay = displaySurface?.playerLayer.isReadyForDisplay == true
 
         let currentSeconds = attachedPlayer.currentTime().seconds
         if VideoStartupPolicy.canReuseCompletedPreroll(
@@ -582,7 +613,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         }
 
         let url = source.url
-        let canPersistVideo = await MediaFileDiskCache.shared.supportsPersistence(url: url, kind: .video)
+        let canPersistVideo = MediaFileDiskCache.shared.supportsPersistence(url: url, kind: .video)
 
         if canPersistVideo,
            let cachedPlaybackURL = await MediaFileDiskCache.shared.cachedFileURL(for: url) {
@@ -624,6 +655,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         isVisible = visible
         if #available(iOS 26.0, *) { player?.networkResourcePriority = visible ? .high : .low }
         if !visible {
+            visibleStartupStartedAt = nil
             releaseHeldFrame()
             qualityRampTask?.cancel()
             qualityRampTask = nil
@@ -638,9 +670,10 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         if needsRewindForNextVisit { rewindForNextVisit() }
         visibleFirstFrameLogged = false
         playbackStartedAt = Date()
+        visibleStartupStartedAt = playbackStartedAt
         shouldUploadQoE = isVisible && MediaControlConfig.shared.shouldUploadAccessLog()
         if let activeIdentity {
-            NetworkQualityMonitor.shared.setActivePlayback(identity: activeIdentity, buffering: true)
+            NetworkQualityMonitor.shared.beginActivePlayback(identity: activeIdentity)
             if let player { updateSpeculativePlaybackBudget(player: player) }
         }
         if let player, isReadyForPlayback {
@@ -799,6 +832,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
 
     func stop(reason: String) {
         cleanupCurrentPlayer(reason: reason)
+        visibleStartupStartedAt = nil
         activeIdentity = nil
         activeURL = nil
     }
@@ -835,7 +869,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
                         didLogItemReady = true
                         MediaPerformance.measure(
                             self.playbackEvent(
-                                "video_item_ready url=\(url.lastPathComponent)"
+                                "video_item_ready width=\(Int(player.currentItem?.presentationSize.width ?? 0)) height=\(Int(player.currentItem?.presentationSize.height ?? 0)) url=\(url.lastPathComponent)"
                             ),
                             since: startedAt
                         )
@@ -931,6 +965,9 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         playbackPhase = .visible
         shouldPlayWhileAwaitingFirstFrame = false
         isReadyForPlayback = true
+        if isVisible {
+            player.currentItem?.preferredForwardBufferDuration = NetworkQualityMonitor.shared.activeForwardBufferDuration
+        }
         releaseHeldFrame()
         updateSpeculativePlaybackBudget(player: player)
         if isVisible { startQualityRampMonitoring(player: player, generation: generation) }
@@ -951,7 +988,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
     private func recordVisibleFirstFrame(player: AVPlayer, reason: String, hiddenAdvanceSeconds: TimeInterval) {
         guard isVisible, !visibleFirstFrameLogged else { return }
         visibleFirstFrameLogged = true
-        let startedAt = playbackStartedAt ?? Date()
+        let startedAt = visibleStartupStartedAt ?? playbackStartedAt ?? Date()
         let metadata = startupMetadata.isEmpty
             ? "url=\(activeURL?.lastPathComponent ?? "unknown")"
             : startupMetadata
@@ -967,11 +1004,11 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             "video_first_frame \(dimensions) reason=\(reason) position_ms=\(positionMilliseconds) hidden_ms=\(hiddenMilliseconds) layer_ready_ms=\(layerReadyMilliseconds) attachment_ms=\(attachmentMilliseconds) preroll_ms=\(prerollMilliseconds) preparation_ms=\(preparationMilliseconds) \(metadata)"
         )
         if let startupInterval {
-            MediaPerformance.endInterval(startupInterval, event: firstFrameEvent)
+            MediaPerformance.endInterval(startupInterval,
+                event: playbackEvent("video_startup_attempt_completed \(metadata)"), upload: false)
             self.startupInterval = nil
-        } else {
-            MediaPerformance.measure(firstFrameEvent, since: startedAt)
         }
+        MediaPerformance.measure(firstFrameEvent, since: startedAt)
         updatePlaybackState(for: player)
     }
 
@@ -989,7 +1026,8 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             return ExactVideoQualityPolicy.isReady(size: item.presentationSize, target: target,
                 sourceWidth: expectedPixelWidth, sourceHeight: expectedPixelHeight,
                 buffered: bufferedAheadSeconds(item: item, currentSeconds: current),
-                remaining: expectedDurationSeconds.map { max(0, $0 - current) })
+                remaining: expectedDurationSeconds.map { max(0, $0 - current) },
+                selectedRenditionSize: selectedRenditionSize)
         }
 
         if hasCompletedPreroll {
@@ -1020,6 +1058,22 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         return bufferedAhead >= 0.75
     }
 
+    private func resolveSelectedRendition(player: AVPlayer, generation: Int) {
+        renditionMetadataTask?.cancel()
+        guard selectedRenditionSize == nil,
+              ExactVideoQualityPolicy.target(in: activePlaybackURL) != nil,
+              let asset = player.currentItem?.asset else { return }
+        // Runs beside preparation, so metadata cannot extend startup deadlines.
+        renditionMetadataTask = Task { @MainActor [weak self, weak player] in
+            let size = await ExactVideoQualityPolicy.selectedRenditionSize(asset: asset)
+            guard let self, let player, !Task.isCancelled,
+                  self.isCurrentPlayer(player, generation: generation) else { return }
+            self.selectedRenditionSize = size
+            self.attemptRevealVideo(reason: "selected_rendition_ready")
+            self.updatePlaybackState(for: player)
+        }
+    }
+
     private func observeNetworkAccess(player: AVPlayer, generation: Int) {
         if let accessLogObserver { NotificationCenter.default.removeObserver(accessLogObserver) }
         accessLogObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemNewAccessLogEntry, object: player.currentItem, queue: .main) { [weak self, weak player] _ in
@@ -1038,7 +1092,13 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         let currentSeconds = player.currentTime().seconds
         let ahead = bufferedAheadSeconds(item: item, currentSeconds: currentSeconds)
         let remaining = finiteSeconds(item?.duration).flatMap { currentSeconds.isFinite ? max(0, $0 - currentSeconds) : nil }
+        NetworkQualityMonitor.shared.recordStartupBuffer(identity: activeIdentity, seconds: ahead)
         let healthy = StoryPreheatPolicy.canResumePreparation(visible: isReadyForPlayback, stalled: stallEpisodeStartedAt != nil, local: activePlaybackURL?.isFileURL == true, likelyToKeepUp: item?.isPlaybackLikelyToKeepUp == true, bufferedAhead: ahead, throughput: NetworkQualityMonitor.shared.recentPlaybackThroughput, recoveryReserve: NetworkQualityMonitor.shared.playbackRecoveryReserve, coolingDown: NetworkQualityMonitor.shared.playbackRecoveryCoolingDown, remainingSeconds: remaining)
+        // Ordinary first-frame/buffer acquisition is not a confirmed stall. Keep
+        // its nearest in-flight neighbor until healthy playback admits new work.
+        // A confirmed stall/recovery changes the monitor phase independently.
+        if !healthy, stallEpisodeStartedAt == nil,
+           NetworkQualityMonitor.shared.isStartingPlayback(identity: activeIdentity) { return }
         NetworkQualityMonitor.shared.setActivePlayback(identity: activeIdentity, buffering: !healthy)
     }
 
@@ -2085,7 +2145,8 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         if hasHealthyBuffer && !isPaused && player.timeControlStatus == .playing {
             if qualityHealthySince == nil { qualityHealthySince = Date() }
         } else { qualityHealthySince = nil }
-        if activeURL.map(ExactVideoQualityPolicy.supports) == true,
+        if !usesAdaptiveStartup(),
+           activeURL.map(ExactVideoQualityPolicy.supports) == true,
            ExactVideoQualityPolicy.shouldUpgrade(target: ExactVideoQualityPolicy.target(in: activePlaybackURL),
             healthySeconds: qualityHealthySince.map { Date().timeIntervalSince($0) } ?? 0,
             remaining: remainingSeconds, throughput: NetworkQualityMonitor.shared.measuredThroughputBitsPerSecond,
@@ -2238,6 +2299,9 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         playbackGeneration += 1
         playTask?.cancel()
         playTask = nil
+        renditionMetadataTask?.cancel()
+        renditionMetadataTask = nil
+        selectedRenditionSize = nil
         revealTask?.cancel()
         revealTask = nil
         seekTask?.cancel()

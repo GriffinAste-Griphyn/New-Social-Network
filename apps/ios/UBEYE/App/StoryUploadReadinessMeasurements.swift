@@ -11,6 +11,8 @@ final class StoryUploadReadinessMeasurements {
         let submittedAt: Date
         let acceptedAt: Date
         let bytes: Int64
+        var experiment: String? = nil
+        var network: String? = nil
     }
     private let defaults: UserDefaults
     private var entries: [String: Entry]
@@ -29,7 +31,9 @@ final class StoryUploadReadinessMeasurements {
         guard completed[storyId] == nil else { return }
         if entries[storyId] == nil {
             MediaPerformance.measure("media_delivery_accepted story=\(storyId) installation=\(StoryDeliveryMeasurements.installationID) attempt=\(attempt)", since: submittedAt)
-            entries[storyId] = Entry(attempt: attempt, kind: kind, submittedAt: submittedAt, acceptedAt: Date(), bytes: bytes)
+            entries[storyId] = Entry(attempt: attempt, kind: kind, submittedAt: submittedAt, acceptedAt: Date(), bytes: bytes,
+                experiment: MediaControlConfig.shared.uploadExperiment,
+                network: NetworkQualityMonitor.shared.telemetryNetworkClass)
         }
         // Bound durable diagnostic state even if readiness polling is interrupted.
         if entries.count > 50 {
@@ -49,8 +53,9 @@ final class StoryUploadReadinessMeasurements {
         }
         MediaPerformance.measure("media_delivery_ready story=\(storyId) installation=\(StoryDeliveryMeasurements.installationID)", since: entry.acceptedAt)
         let kind = entry.kind == .image ? "image" : "video"
-        MediaPerformance.measure("\(kind)_upload_phase attempt=\(entry.attempt) phase=accepted_to_ready bytes=\(entry.bytes)", since: entry.acceptedAt)
-        MediaPerformance.measure("\(kind)_upload_phase attempt=\(entry.attempt) phase=tap_to_ready bytes=\(entry.bytes)", since: entry.submittedAt)
+        let cohort = "upload_experiment=\(entry.experiment ?? "legacy-unspecified") network_class=\(entry.network ?? "unknown")"
+        MediaPerformance.measure("\(kind)_upload_phase attempt=\(entry.attempt) phase=accepted_to_ready bytes=\(entry.bytes) \(cohort)", since: entry.acceptedAt)
+        MediaPerformance.measure("\(kind)_upload_phase attempt=\(entry.attempt) phase=tap_to_ready bytes=\(entry.bytes) \(cohort)", since: entry.submittedAt)
         persist()
         MediaPerformance.flushUploadEvents()
     }

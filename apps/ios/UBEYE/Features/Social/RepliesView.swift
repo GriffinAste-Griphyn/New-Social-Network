@@ -28,7 +28,7 @@ struct RepliesView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(alignment: .center) {
                         Text("Replies")
-                            .font(.system(size: 30, weight: .semibold))
+                            .font(UBEYETypography.title)
                         Spacer()
                         TopAvatarSpacer()
                     }
@@ -154,7 +154,13 @@ private struct ReplyCardLoadingSkeleton: View {
             UBEYESkeletonLine(width: 10, height: 15)
         }
         .padding(14)
-        .ubeyeCard()
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
+                .padding(.leading, 74)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -175,13 +181,13 @@ struct ExpoReplyCard: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(row.creator.name)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(UBEYETypography.rowTitle)
                 Text("@\(row.creator.handle) · \(row.timestamp)")
-                    .font(.caption.weight(.medium))
+                    .font(UBEYETypography.caption)
                     .foregroundStyle(Color.ubeyeMuted)
                     .lineLimit(1)
                 Text(row.message)
-                    .font(.subheadline)
+                    .font(UBEYETypography.secondary)
                     .foregroundStyle(Color.ubeyeInk)
                     .lineLimit(2)
             }
@@ -193,12 +199,19 @@ struct ExpoReplyCard: View {
                     .tint(.ubeyeRed)
             } else {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(Color.ubeyeMuted.opacity(0.65))
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(Color.ubeyeMuted)
             }
         }
         .padding(14)
-        .ubeyeCard()
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.ubeyeDivider)
+                .frame(height: 0.5)
+                .padding(.leading, 74)
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -380,18 +393,18 @@ private struct ReplyRowShell: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.headline)
+                        .font(UBEYETypography.rowTitle)
                         .lineLimit(1)
                     Text("@\(handle)")
-                        .font(.caption)
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(1)
                     Text(message)
-                        .font(.subheadline)
+                        .font(UBEYETypography.secondary)
                         .foregroundStyle(Color.ubeyeInk)
                         .lineLimit(2)
                     Text(createdAt)
-                        .font(.caption2.weight(.semibold))
+                        .font(UBEYETypography.caption)
                         .foregroundStyle(Color.ubeyeMuted)
                         .lineLimit(1)
                 }
@@ -407,7 +420,14 @@ private struct ReplyRowShell: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .padding(12)
-            .ubeyeCard()
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.ubeyeDivider)
+                    .frame(height: 0.5)
+                    .padding(.leading, 72)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import Network
 import UIKit
 
 enum TusUploadChunkPolicy {
@@ -11,6 +12,38 @@ enum TusUploadChunkPolicy {
     static func limit(_ requested: Int64) -> Int64 {
         let bounded = min(maximum, max(minimum, requested))
         return bounded - bounded % alignment
+    }
+
+    // Each additional background task can incur an iOS resume scheduling delay.
+    // Keep ordinary stories in one file-backed PATCH; TUS still resumes from the
+    // server's acknowledged offset after interruption. Bound larger files by the
+    // provider's 200 MiB request limit, not the foreground adaptive chunk target.
+    static func backgroundLength(remaining: Int64) -> Int64 {
+        min(max(remaining, 0), maximum)
+    }
+}
+
+struct UploadProgressDeadline {
+    private(set) var lastProgressAt: TimeInterval
+    private var sent: Int64 = 0
+    private var received: Int64 = 0
+
+    init(now: TimeInterval) { lastProgressAt = now }
+
+    mutating func isStalled(sent: Int64, received: Int64, now: TimeInterval, timeout: TimeInterval,
+                           waitingForNetwork: Bool = false) -> Bool {
+        if waitingForNetwork {
+            self.sent = sent
+            self.received = received
+            lastProgressAt = now
+            return false
+        }
+        if sent != self.sent || received != self.received {
+            self.sent = sent
+            self.received = received
+            lastProgressAt = now
+        }
+        return now - lastProgressAt >= timeout
     }
 }
 
@@ -54,14 +87,26 @@ struct StoryTransferIdentity: Codable, Equatable {
         return result
     }
     func matches(attemptID: String?, uploadURL: URL) -> Bool {
-        self.attemptID == attemptID && self.uploadURL == uploadURL
+        matchesAttempt(attemptID) && self.uploadURL == uploadURL
+    }
+    func matchesAttempt(_ attemptID: String?) -> Bool {
+        guard let attemptID else { return false }
+        if self.attemptID == attemptID { return true }
+        // A submitted manifest from an older build may own an in-flight draft
+        // task. Accept only the exact UUID alias; signed URLs still match exactly.
+        guard attemptID.hasPrefix("pending-story-"), self.attemptID.hasPrefix("draft-") else { return false }
+        let submitted = String(attemptID.dropFirst("pending-story-".count))
+        let draft = String(self.attemptID.dropFirst("draft-".count))
+        return UUID(uuidString: submitted) != nil && submitted == draft
     }
 }
 
 final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
     static let sessionIdentifier = "com.griffinaste.ubeye.story-upload.tus"
     static let shared = BackgroundTusUploadTransport()
-    static let uploadTimeout: TimeInterval = 6 * 60 * 60
+    static let uploadTimeout: TimeInterval = 60
+    static let resourceTimeout: TimeInterval = 6 * 60 * 60
+    static let noProgressTimeout: TimeInterval = 45
 
     struct ChunkChain {
         let sourceURL: URL
@@ -94,7 +139,21 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
     private var systemCompletionHandler: (() -> Void)?
     private var continuationWorkCount = 0
     private var finishedSystemEvents = false
+    private var progressDeadlines: [Int: UploadProgressDeadline] = [:]
+    private var stalledTaskIDs: Set<Int> = []
+    private var progressTimer: DispatchSourceTimer?
+    private let stallTimeout: TimeInterval
     private let configurationOverride: URLSessionConfiguration?
+    private let networkMonitor = NWPathMonitor()
+    private var networkPath: NWPath?
+    private let networkAllowedOverride: ((URLRequest?) -> Bool)?
+
+    static func allowsNetwork(connected: Bool, cellular: Bool, expensive: Bool, constrained: Bool,
+                              request: URLRequest?) -> Bool {
+        connected && (!cellular || request?.allowsCellularAccess != false) &&
+            (!expensive || request?.allowsExpensiveNetworkAccess != false) &&
+            (!constrained || request?.allowsConstrainedNetworkAccess != false)
+    }
     private lazy var session: URLSession = {
         let configuration = configurationOverride ?? URLSessionConfiguration.background(
             withIdentifier: Self.sessionIdentifier
@@ -103,7 +162,7 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
         configuration.sessionSendsLaunchEvents = true
         configuration.waitsForConnectivity = true
         configuration.timeoutIntervalForRequest = Self.uploadTimeout
-        configuration.timeoutIntervalForResource = Self.uploadTimeout
+        configuration.timeoutIntervalForResource = Self.resourceTimeout
         return URLSession(
             configuration: configuration,
             delegate: self,
@@ -111,10 +170,76 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
         )
     }()
 
-    init(configuration: URLSessionConfiguration? = nil) {
+    init(configuration: URLSessionConfiguration? = nil, stallTimeout: TimeInterval = noProgressTimeout,
+         networkAllowed: ((URLRequest?) -> Bool)? = nil) {
         configurationOverride = configuration
+        self.stallTimeout = stallTimeout
+        networkAllowedOverride = networkAllowed
         super.init()
         if configuration == nil { removeAbandonedChunkFiles() }
+        // Initialize once before the timer can access the session. A restored
+        // system-owned task gets the same progress deadline as a new task.
+        _ = session
+        if configuration == nil {
+            networkMonitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                self.lock.lock()
+                self.networkPath = path
+                // A path change gets a full grace period; time spent offline is
+                // never charged to the next permitted transfer.
+                self.progressDeadlines.removeAll()
+                self.lock.unlock()
+            }
+            networkMonitor.start(queue: DispatchQueue(label: "com.griffinaste.ubeye.upload-network"))
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.griffinaste.ubeye.upload-progress"))
+        let interval = min(5, max(0.05, stallTimeout / 3))
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in self?.checkProgress() }
+        progressTimer = timer
+        timer.resume()
+    }
+
+    func invalidateAndCancel() {
+        progressTimer?.cancel()
+        networkMonitor.cancel()
+        session.invalidateAndCancel()
+    }
+
+    private func checkProgress() {
+        session.getAllTasks { [weak self] tasks in
+            guard let self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.lock.lock()
+            let liveIDs = Set(tasks.map(\.taskIdentifier))
+            self.progressDeadlines = self.progressDeadlines.filter { liveIDs.contains($0.key) }
+            var stalled: [URLSessionTask] = []
+            for task in tasks where task.state == .running || task.state == .suspended {
+                let id = task.taskIdentifier
+                guard !self.stalledTaskIDs.contains(id) else { continue }
+                let request = task.currentRequest ?? task.originalRequest
+                let allowed = self.networkAllowedOverride?(request) ?? self.networkPath.map {
+                    Self.allowsNetwork(connected: $0.status == .satisfied, cellular: $0.usesInterfaceType(.cellular),
+                        expensive: $0.isExpensive, constrained: $0.isConstrained, request: request)
+                } ?? (self.configurationOverride != nil)
+                var deadline = self.progressDeadlines[id] ?? UploadProgressDeadline(now: now)
+                if deadline.isStalled(sent: task.countOfBytesSent, received: task.countOfBytesReceived,
+                                      now: now, timeout: self.stallTimeout, waitingForNetwork: !allowed) {
+                    self.stalledTaskIDs.insert(id)
+                    stalled.append(task)
+                }
+                self.progressDeadlines[id] = deadline
+            }
+            self.lock.unlock()
+            // Wait for didCompleteWithError before retrying or deleting the body.
+            // Never race a still-running PATCH with a replacement PATCH.
+            for task in stalled {
+                if let identity = StoryTransferIdentity.decode(task.taskDescription) {
+                    MediaPerformance.mark("video_upload_phase attempt=\(identity.attemptID) phase=stall_detected")
+                }
+                task.cancel()
+            }
+        }
     }
 
     func upload(
@@ -137,6 +262,8 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
     }
 
     private func enqueue(request: URLRequest, pending: PendingUpload) {
+        var request = request
+        request.timeoutInterval = min(request.timeoutInterval, Self.uploadTimeout)
         let task = session.uploadTask(with: request, fromFile: pending.bodyFileURL)
         if let chain = pending.chain, let attempt = chain.attemptId {
             task.taskDescription = StoryTransferIdentity(attemptID: attempt, uploadURL: chain.uploadURL,
@@ -144,6 +271,7 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
         } else { task.taskDescription = pending.bodyFileURL.path }
         lock.lock()
         pendingUploads[task.taskIdentifier] = pending
+        progressDeadlines[task.taskIdentifier] = UploadProgressDeadline(now: ProcessInfo.processInfo.systemUptime)
         lock.unlock()
         pending.cancellation.register(task)
         task.resume()
@@ -183,7 +311,7 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
         _ = session
     }
 
-    func waitForRestoredTransfer(attemptID: String?, uploadURL: URL) async throws {
+    func waitForRestoredTransfer(attemptID: String?, uploadURL: URL, allowMetered: Bool = false) async throws -> Bool {
         let started = Date()
         var observed = false
         while true {
@@ -195,15 +323,33 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
             }
             guard !tasks.isEmpty else { break }
             observed = true
+            if allowMetered {
+                // Keep a healthy Wi-Fi transfer. When its private-only request
+                // cannot use a newly connected path, settle it before reading HEAD.
+                for task in tasks {
+                    let request = task.currentRequest ?? task.originalRequest
+                    let restricted = request?.allowsCellularAccess == false || request?.allowsExpensiveNetworkAccess == false ||
+                        request?.allowsConstrainedNetworkAccess == false
+                    let incompatiblePath: Bool = lock.withLock {
+                        if let networkAllowedOverride { return !networkAllowedOverride(request) }
+                        guard let path = networkPath, path.status == .satisfied else { return false }
+                        return !Self.allowsNetwork(connected: true, cellular: path.usesInterfaceType(.cellular),
+                            expensive: path.isExpensive, constrained: path.isConstrained, request: request)
+                    }
+                    if restricted && incompatiblePath { task.cancel() }
+                }
+            }
             // Do not restart this upload while its previous PATCH is still owned by
-            // the system. Loss of connectivity is handled by URLSession's timeout.
+            // the system. The progress monitor cancels stalled restored tasks;
+            // this loop waits until cancellation completes before reading HEAD.
             try await Task.sleep(for: .milliseconds(250))
         }
         if observed { MediaPerformance.measure("background_upload_resume result=reattached", since: started) }
+        return observed
     }
 
     func cancelTransfer(attemptID: String) async {
-        for task in await allTasks() where StoryTransferIdentity.decode(task.taskDescription)?.attemptID == attemptID {
+        for task in await allTasks() where StoryTransferIdentity.decode(task.taskDescription)?.matchesAttempt(attemptID) == true {
             task.cancel()
         }
     }
@@ -274,6 +420,8 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
     ) {
         lock.lock()
         let pending = pendingUploads.removeValue(forKey: task.taskIdentifier)
+        let stalled = stalledTaskIDs.remove(task.taskIdentifier) != nil
+        progressDeadlines.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
 
         let restored = StoryTransferIdentity.decode(task.taskDescription)
@@ -296,6 +444,10 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
         }
         if pending.cancellation.isCancelled {
             pending.continuation.resume(throwing: CancellationError())
+        } else if stalled, error != nil {
+            // This is recoverable inactivity, not a user cancellation. The API
+            // retry loop must reconcile the offset before transmitting again.
+            pending.continuation.resume(throwing: URLError(.timedOut))
         } else if let error {
             pending.continuation.resume(throwing: error)
         } else if var chain = pending.chain,
@@ -305,8 +457,7 @@ final class BackgroundTusUploadTransport: NSObject, URLSessionDataDelegate, URLS
                   nextOffset == chain.offset + chain.length,
                   nextOffset < chain.totalBytes {
             chain.offset = nextOffset
-            chain.length = chain.controller?.nextLength(remaining: chain.totalBytes - nextOffset)
-                ?? min(chain.limit, chain.totalBytes - nextOffset)
+            chain.length = TusUploadChunkPolicy.backgroundLength(remaining: chain.totalBytes - nextOffset)
             lock.lock()
             continuationWorkCount += 1
             lock.unlock()

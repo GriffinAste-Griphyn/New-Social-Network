@@ -11,17 +11,25 @@ actor APITransport {
     private let session: URLSession
     private let decoder = JSONDecoder()
     private var feedResponses: [String: CachedResponse] = [:]
+    private var feedRevision: UInt64 = 0
     private let maximumBodyBytes = 2 * 1_024 * 1_024
 
     init(session: URLSession) { self.session = session }
 
-    func data(for original: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func data(for original: URLRequest, feedRevision requestedRevision: UInt64 = 0) async throws -> (Data, HTTPURLResponse) {
         var request = original
         let conditionalKey = feedKey(request)
+        if conditionalKey != nil, requestedRevision > feedRevision {
+            feedRevision = requestedRevision
+            feedResponses.removeAll()
+        }
+        let revision = feedRevision
         let cached = conditionalKey.flatMap { feedResponses[$0] }
         if let cached, Date().timeIntervalSince(cached.storedAt) < 60 {
             request.setValue(cached.etag, forHTTPHeaderField: "If-None-Match")
         }
+        // Cancellation may arrive while this call waits to enter the actor.
+        try Task.checkCancellation()
         var (data, response) = try await session.data(for: request)
         guard var http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         if http.statusCode == 304 {
@@ -30,11 +38,13 @@ actor APITransport {
             }
             // Recover from an intermediary's unsolicited 304 without a body.
             request.setValue(nil, forHTTPHeaderField: "If-None-Match")
+            try Task.checkCancellation()
             (data, response) = try await session.data(for: request)
             guard let retried = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
             http = retried
         }
-        if let key = conditionalKey, http.statusCode == 200,
+        if requestedRevision == feedRevision, revision == feedRevision,
+           let key = conditionalKey, http.statusCode == 200,
            data.count <= maximumBodyBytes, let etag = http.value(forHTTPHeaderField: "ETag") {
             if feedResponses.count >= 8, feedResponses[key] == nil,
                let oldest = feedResponses.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
