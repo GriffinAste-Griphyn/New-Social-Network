@@ -210,8 +210,8 @@ final class MediaPerformanceTests: XCTestCase {
     func testColdStartupRetainsHDWithShortBufferAndKeepsTimingAcrossFallback() async throws {
         for restricted in [false, true] {
             let url = URL(string: "https://media.invalid/api/story-media/cloudflare-stream/id/manifest/video.m3u8?selection=exact-v1&token=signed")!
-            let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url in
-                MediaPlaybackQuality.startupPlaybackURL(for: url, policy: .init(usesAdaptiveStartup: false,
+            let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url, duration in
+                MediaPlaybackQuality.startupPlaybackURL(for: url, durationSeconds: duration, policy: .init(usesAdaptiveStartup: true,
                     isRestricted: restricted, preparedPeakBitRate: restricted ? 3_000_000 : 8_000_000))
             })
             defer { controller.stop(reason: "test_complete") }
@@ -299,8 +299,8 @@ final class MediaPerformanceTests: XCTestCase {
         let source = StoryVideoPlaybackSource(identity: "same-story",
             url: URL(string: "https://media.invalid/api/story-media/cloudflare-stream/id/manifest/video.m3u8?selection=exact-v1&token=signed")!,
             durationSeconds: 8, pixelWidth: 1080, pixelHeight: 1920)
-        let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url in
-            MediaPlaybackQuality.startupPlaybackURL(for: url, policy: .init(
+        let controller = AutoPlayVideoPlaybackController(startupPlaybackURL: { url, duration in
+            MediaPlaybackQuality.startupPlaybackURL(for: url, durationSeconds: duration, policy: .init(
                 usesAdaptiveStartup: false, isRestricted: false, preparedPeakBitRate: 8_000_000))
         }, usesAdaptiveStartup: { false })
         defer { controller.stop(reason: "test_complete"); pool.removeAll() }
@@ -2267,7 +2267,7 @@ final class MediaPerformanceTests: XCTestCase {
         XCTAssertEqual(adaptive, capableURL)
         XCTAssertNil(ExactVideoQualityPolicy.target(in: adaptive))
         XCTAssertFalse(MediaPlaybackQuality.isStartupQualityLocked(adaptive))
-        let source = StoryVideoPlaybackSource(identity: "adaptive-handoff", url: capableURL, durationSeconds: 8)
+        let source = StoryVideoPlaybackSource(identity: "adaptive-handoff", url: capableURL, durationSeconds: 30)
         let warmed = AVPlayer(playerItem: AVPlayerItem(url: adaptive))
         let pool = StoryVideoPlaybackPool(maxPreparedPlayers: 1) { _ in
             StoryVideoPlaybackPool.PreparedPlayer(player: warmed, playbackURL: adaptive, cacheState: "test", wasPrerolled: true)
@@ -2276,12 +2276,50 @@ final class MediaPerformanceTests: XCTestCase {
         for _ in 0..<20 { await Task.yield() }
         let controller = AutoPlayVideoPlaybackController()
         defer { controller.stop(reason: "test_complete"); pool.removeAll() }
-        controller.play(source: source, expectedDuration: 8, playerPool: pool, refreshSource: { nil },
+        controller.play(source: source, expectedDuration: 30, playerPool: pool, refreshSource: { nil },
             isPaused: true, onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
         for _ in 0..<100 where controller.player == nil { try await Task.sleep(for: .milliseconds(5)) }
         // Discarding this player would repeat the network request after the tap.
         XCTAssertTrue(controller.player === warmed)
         XCTAssertNotNil(warmed.currentItem)
+
+        let direct = URL(string: "https://media.invalid/direct/video.m3u8")!
+        let short = StoryVideoPlaybackSource(identity: "short", url: capableURL, durationSeconds: 1.97,
+            pixelWidth: 1080, pixelHeight: 1920, adaptiveURL: direct, playbackExpiresAt: Date().addingTimeInterval(600))
+        XCTAssertEqual(short.deliveryURL, capableURL)
+        let stale = AVPlayer(playerItem: AVPlayerItem(url: direct))
+        let stalePool = StoryVideoPlaybackPool(maxPreparedPlayers: 1) { _ in
+            .init(player: stale, playbackURL: direct, cacheState: "miss", wasPrerolled: true)
+        }
+        defer { stalePool.removeAll() }
+        stalePool.prepare(sources: [short], activeIdentity: nil)
+        for _ in 0..<20 { await Task.yield() }
+        controller.play(source: short, expectedDuration: short.durationSeconds, playerPool: stalePool,
+            refreshSource: { nil }, isPaused: true, onReadyForPlayback: {}, onProgress: { _ in }, onFinished: {})
+        for _ in 0..<100 where controller.player == nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(stale.currentItem)
+        let asset = try XCTUnwrap(controller.player?.currentItem?.asset as? AVURLAsset)
+        XCTAssertEqual(ExactVideoQualityPolicy.target(in: asset.url), 1080)
+        XCTAssertEqual(MediaPlaybackQuality.adaptivePlaybackURL(for: asset.url), capableURL)
+    }
+
+    func testShortStoryHDSelectionWithAdaptiveStartup() throws {
+        let url = URL(string: "https://media.invalid/api/story-media/stream/video.m3u8?token=signed&selection=exact-v1")!
+        for restricted in [true, false] {
+            let policy = MediaPlaybackQuality.StartupSelectionPolicy(usesAdaptiveStartup: true,
+                isRestricted: restricted, preparedPeakBitRate: 8_000_000)
+            for duration in [1.97, 2, 8] {
+                let selected = MediaPlaybackQuality.startupPlaybackURL(for: url, durationSeconds: duration, policy: policy)
+                XCTAssertEqual(ExactVideoQualityPolicy.target(in: selected), restricted ? 720 : 1080)
+                XCTAssertEqual(MediaPlaybackQuality.adaptivePlaybackURL(for: selected), url)
+            }
+            for duration: TimeInterval? in [nil, -1, 0, .nan, .infinity, 8.01, 10, 60] {
+                XCTAssertEqual(MediaPlaybackQuality.startupPlaybackURL(for: url, durationSeconds: duration, policy: policy), url)
+            }
+            for other in [URL(fileURLWithPath: "/offline.movpkg"), URL(string: "https://media.invalid/video.m3u8")!] {
+                XCTAssertEqual(MediaPlaybackQuality.startupPlaybackURL(for: other, durationSeconds: 2, policy: policy), other)
+            }
+        }
     }
 
     @MainActor

@@ -29,9 +29,16 @@ struct StoryVideoPlaybackSource: Hashable {
         self.playbackExpiresAt = playbackExpiresAt
     }
 
+    // A short clip can finish within the initial buffer before adaptive playback
+    // changes variants. Keep the signed app manifest for exact selection.
+    var prefersShortClipHD: Bool {
+        ExactVideoQualityPolicy.prefersHDStartup(url: url, durationSeconds: durationSeconds)
+    }
+
     @MainActor var deliveryURL: URL {
         StoryPlaybackURLPolicy.deliveryURL(canonical: url, adaptive: adaptiveURL,
-            expiresAt: playbackExpiresAt, usesAdaptiveStartup: MediaControlConfig.shared.usesAdaptiveStartup)
+            expiresAt: playbackExpiresAt,
+            usesAdaptiveStartup: MediaControlConfig.shared.usesAdaptiveStartup && !prefersShortClipHD)
     }
 
     func representsSameMedia(as other: StoryVideoPlaybackSource?) -> Bool {
@@ -126,18 +133,19 @@ enum MediaPlaybackQuality {
     }
 
     @MainActor
-    static func startupPlaybackURL(for url: URL) -> URL {
-        startupPlaybackURL(for: url, policy: StartupSelectionPolicy(
+    static func startupPlaybackURL(for url: URL, durationSeconds: TimeInterval? = nil) -> URL {
+        startupPlaybackURL(for: url, durationSeconds: durationSeconds, policy: StartupSelectionPolicy(
             usesAdaptiveStartup: MediaControlConfig.shared.usesAdaptiveStartup,
             isRestricted: !NetworkQualityMonitor.shared.allowsStreamingHintRelaxation,
             preparedPeakBitRate: NetworkQualityMonitor.shared.preparedStreamingPeakBitRate))
     }
 
-    static func startupPlaybackURL(for url: URL, policy: StartupSelectionPolicy) -> URL {
+    static func startupPlaybackURL(for url: URL, durationSeconds: TimeInterval? = nil, policy: StartupSelectionPolicy) -> URL {
         let adaptiveURL = adaptivePlaybackURL(for: url)
-        // The capability marker is not a request for a fixed rendition. Honor the
-        // server's adaptive rollout before selecting an exact-quality manifest.
-        guard !policy.usesAdaptiveStartup else { return adaptiveURL }
+        if policy.usesAdaptiveStartup,
+           !ExactVideoQualityPolicy.prefersHDStartup(url: adaptiveURL, durationSeconds: durationSeconds) {
+            return adaptiveURL
+        }
         if ExactVideoQualityPolicy.supports(adaptiveURL) {
             return ExactVideoQualityPolicy.url(adaptiveURL, target: policy.isRestricted ? 720 : 1080)
         }
@@ -241,6 +249,14 @@ enum MediaPlaybackQuality {
 /// The capability marker is issued only by servers supporting exact manifests.
 /// A quality target never turns an old server's adaptive response into a guarantee.
 enum ExactVideoQualityPolicy {
+    // Match the standard active buffer. The API's unknown-duration placeholder
+    // is 10 seconds and should keep the usual adaptive behavior.
+    static func prefersHDStartup(url: URL, durationSeconds: TimeInterval?) -> Bool {
+        guard let durationSeconds, durationSeconds > 0,
+              durationSeconds <= VisibleVideoQualityPolicy.activeBufferSeconds(restricted: false) else { return false }
+        return supports(url)
+    }
+
     static func supports(_ url: URL) -> Bool {
         url.scheme == "https" && url.path.hasPrefix("/api/story-media/") &&
             url.pathExtension == "m3u8" &&

@@ -1470,7 +1470,7 @@ final class StoryVideoPlaybackPool: ObservableObject {
         let preparationStartedAt = Date()
         let resolved = await resolvePlaybackURL(for: source)
         let playbackURL = MediaPlaybackQuality.startupPlaybackURL(
-            for: resolved.playbackURL
+            for: resolved.playbackURL, durationSeconds: source.durationSeconds
         )
         let asset = AVURLAsset(url: playbackURL)
 

@@ -98,14 +98,14 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
     private var shouldPlayWhileAwaitingFirstFrame = false
     private var stallEpisodeStartedAt: Date?
 
-    private let resolveStartupPlaybackURL: @MainActor (URL) -> URL
+    private let resolveStartupPlaybackURL: @MainActor (URL, TimeInterval?) -> URL
     private let usesAdaptiveStartup: @MainActor () -> Bool
 
     init(
-        startupPlaybackURL: (@MainActor (URL) -> URL)? = nil,
+        startupPlaybackURL: (@MainActor (URL, TimeInterval?) -> URL)? = nil,
         usesAdaptiveStartup: @escaping @MainActor () -> Bool = { MediaControlConfig.shared.usesAdaptiveStartup }
     ) {
-        resolveStartupPlaybackURL = startupPlaybackURL ?? { MediaPlaybackQuality.startupPlaybackURL(for: $0) }
+        resolveStartupPlaybackURL = startupPlaybackURL ?? { MediaPlaybackQuality.startupPlaybackURL(for: $0, durationSeconds: $1) }
         self.usesAdaptiveStartup = usesAdaptiveStartup
     }
 
@@ -126,7 +126,8 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
         self.isPaused = isPaused
         let nextExpectedDurationSeconds = expectedDuration.map { max(0.001, $0) }
 
-        if source.representsSameMedia(as: activePlaybackSource),
+        if let activePlaybackSource, source.representsSameMedia(as: activePlaybackSource),
+           (!source.prefersShortClipHD || activePlaybackSource.prefersShortClipHD),
            (usesAdaptiveStartup() || !ExactVideoQualityPolicy.supports(source.url) || (activePlaybackURL ?? activeURL).map(ExactVideoQualityPolicy.supports) == true),
            playbackPhase != .idle,
            !hasTerminalPlaybackFailure {
@@ -226,7 +227,10 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             }
             if let candidate = prepared,
                (!MediaPlaybackQuality.allowsPreparedPlaybackURL(candidate.playbackURL) ||
-                (!usesAdaptiveStartup() && ExactVideoQualityPolicy.supports(selected.url) && ExactVideoQualityPolicy.target(in: candidate.playbackURL) == nil)) {
+                ((source.prefersShortClipHD || !usesAdaptiveStartup()) &&
+                 ExactVideoQualityPolicy.supports(selected.url) &&
+                 !candidate.playbackURL.isFileURL &&
+                 ExactVideoQualityPolicy.target(in: candidate.playbackURL) == nil)) {
                 candidate.player.cancelPendingPrerolls()
                 candidate.player.replaceCurrentItem(with: nil)
                 prepared = nil
@@ -255,7 +259,7 @@ final class AutoPlayVideoPlaybackController: ObservableObject {
             let resolvedPlaybackURL = resolved?.playbackURL ?? selected.url
             let defaultPlaybackURL = prepared?.playbackURL ?? (
                 allowsStartupQualityLock
-                    ? self.resolveStartupPlaybackURL(resolvedPlaybackURL)
+                    ? self.resolveStartupPlaybackURL(resolvedPlaybackURL, source.durationSeconds)
                     : MediaPlaybackQuality.adaptivePlaybackURL(for: resolvedPlaybackURL)
             )
             let playbackURL = exactQualityTarget.map {
